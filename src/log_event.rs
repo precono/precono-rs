@@ -114,6 +114,26 @@ impl LogEvent {
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("precono log event serializes")
     }
+
+    /// Serialize log events as a newline-delimited JSON stream: one canonical
+    /// (RFC 8785) JSON event per line, each line terminated by LF.
+    ///
+    /// Accepts a slice or iterator of `LogEvent`, a single event (`[&event]`
+    /// or `std::iter::once(&event)`), or JSON objects.
+    pub fn to_jsonl<I, T>(events: I) -> String
+    where
+        I: IntoIterator<Item = T>,
+        T: Serialize,
+    {
+        crate::jsonl::encode(events)
+    }
+
+    /// Parse a newline-delimited JSON stream of log events. Blank lines are
+    /// ignored; each line is parsed with [`LogEvent::from_json`] semantics
+    /// (`schema_version` default, unknown fields captured in `unmapped`).
+    pub fn from_jsonl(stream: &str) -> Result<Vec<LogEvent>, ValidationErrors> {
+        crate::jsonl::decode(stream, LogEvent::from_json)
+    }
 }
 
 impl<'de> Deserialize<'de> for LogEvent {

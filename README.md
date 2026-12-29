@@ -14,7 +14,7 @@ The crate is named `precono` and provides:
 - parse / serialize with `schema_version` defaults and unknown-field
   preservation in `unmapped`;
 - profile fragment lint and profile-registry validation (code namespace
-  ownership, metadata extension declarations).
+  ownership, metadata and Location extension declarations).
 
 The name comes from Latin *praeco* — herald.
 
@@ -57,6 +57,15 @@ Validation helpers: `validate(target, &value)`, `validate_profile(&profile)`,
 Shared vocabulary: `precono::schema().enum_values("severity")`,
 `Severity::ALL`, `Level::ALL`, `Status::ALL`.
 
+JSONL streams: `Diagnostics::to_jsonl(items)` / `Diagnostics::from_jsonl(stream)`
+and `LogEvent::to_jsonl(events)` / `LogEvent::from_jsonl(stream)` emit one
+canonical (RFC 8785) JSON object per line, each LF-terminated (each line is
+`canonical_json(&model.to_value())`). `to_jsonl` accepts a `Diagnostics`
+collection by reference, a slice/iterator of models, a single model
+(`[&model]`) or JSON objects; `from_jsonl` ignores blank lines and parses each
+line with `from_json` semantics (`schema_version` default, `unmapped`
+capture), returning an error for an invalid or malformed line.
+
 ## Tests
 
 ```sh
@@ -95,7 +104,8 @@ MIT
 - `Location` is an abstract, platform-neutral locator: `artifact` (RFC 3986 URI
   reference), `range` of `Position`s (`offset` 0-based Unicode scalar values;
   `line`/`column` 1-based), `pointer` and `pointer_scheme`, `symbol`, `context`,
-  plus namespaced extension attributes preserved in `Location.unmapped`.
+  plus profile extension attributes keyed `<profile>.<attribute>` (e.g.
+  `metanorma.element_id`) preserved in `Location.unmapped`.
 - JSON-LD keywords `@context`, `@type`, `@id` are accepted as first-class
   fields (`jsonld_context`, `jsonld_type`, `jsonld_id`).
 - `precono::canonical_json` implements RFC 8785 (JCS).

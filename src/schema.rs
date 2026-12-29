@@ -127,7 +127,7 @@ impl SchemaSet {
     }
 
     /// Profile-registry checks for a diagnostic input: source ownership, code
-    /// namespace and metadata extension declarations.
+    /// namespace and metadata and Location extension declarations.
     pub fn registry_errors(
         &self,
         target: &str,
@@ -186,26 +186,12 @@ impl SchemaSet {
             }
         }
 
-        if let Some(serde_json::Value::Object(metadata)) = input_obj.get("metadata") {
-            for (key, value) in metadata {
-                if !is_extension_key(key) {
-                    continue;
-                }
-                match extensions.get(key) {
-                    None => errors.push(ValidationError::new(
-                        format!("/metadata/{key}"),
-                        "undeclared_extension",
-                    )),
-                    Some(declaration) => {
-                        let declared_type = declaration
-                            .get("type")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        if !type_matches(declared_type, value) {
-                            errors.push(ValidationError::new(format!("/metadata/{key}"), "type"));
-                        }
-                    }
-                }
+        for (prefix, container) in [
+            ("/metadata", input_obj.get("metadata")),
+            ("/location", input_obj.get("location")),
+        ] {
+            if let Some(serde_json::Value::Object(fields)) = container {
+                check_extension_fields(prefix, fields, &extensions, &mut errors);
             }
         }
 
@@ -374,6 +360,42 @@ impl SchemaSet {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Check the extension-keyed fields of a registry-checked object (a
+/// diagnostic's `metadata` or `location`) against the merged extension
+/// declarations: every `<profile>.<attribute>` key must be declared and its
+/// JSON value must match the declared `type`. Plain (unnamespaced) fields are
+/// free-form and never rejected.
+fn check_extension_fields(
+    pointer_prefix: &str,
+    fields: &serde_json::Map<String, serde_json::Value>,
+    extensions: &BTreeMap<String, &serde_json::Value>,
+    errors: &mut Vec<ValidationError>,
+) {
+    for (key, value) in fields {
+        if !is_extension_key(key) {
+            continue;
+        }
+        match extensions.get(key) {
+            None => errors.push(ValidationError::new(
+                format!("{pointer_prefix}/{key}"),
+                "undeclared_extension",
+            )),
+            Some(declaration) => {
+                let declared_type = declaration
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !type_matches(declared_type, value) {
+                    errors.push(ValidationError::new(
+                        format!("{pointer_prefix}/{key}"),
+                        "type",
+                    ));
+                }
+            }
         }
     }
 }

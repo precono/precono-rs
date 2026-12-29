@@ -85,6 +85,36 @@ impl Diagnostics {
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("precono diagnostics serializes")
     }
+
+    /// Serialize diagnostics as a newline-delimited JSON stream: one canonical
+    /// (RFC 8785) JSON diagnostic per line, each line terminated by LF.
+    ///
+    /// Accepts a `Diagnostics` collection (by reference), a slice or iterator
+    /// of `Diagnostic`, a single diagnostic (`[&diagnostic]` or
+    /// `std::iter::once(&diagnostic)`), or JSON objects.
+    pub fn to_jsonl<I, T>(items: I) -> String
+    where
+        I: IntoIterator<Item = T>,
+        T: Serialize,
+    {
+        crate::jsonl::encode(items)
+    }
+
+    /// Parse a newline-delimited JSON stream of diagnostics. Blank lines are
+    /// ignored; each line is parsed with [`Diagnostic::from_json`] semantics
+    /// (`schema_version` default, unknown fields captured in `unmapped`).
+    pub fn from_jsonl(stream: &str) -> Result<Vec<Diagnostic>, ValidationErrors> {
+        crate::jsonl::decode(stream, Diagnostic::from_json)
+    }
+}
+
+impl<'a> IntoIterator for &'a Diagnostics {
+    type Item = &'a Diagnostic;
+    type IntoIter = std::slice::Iter<'a, Diagnostic>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.diagnostics.iter()
+    }
 }
 
 impl<'de> Deserialize<'de> for Diagnostics {

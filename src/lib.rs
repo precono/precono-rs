@@ -11,7 +11,10 @@
 //! * parse / serialize with `schema_version` defaults and unknown-field
 //!   preservation in `unmapped`;
 //! * profile fragment lint and profile-registry validation (code namespace
-//!   ownership, extension declarations).
+//!   ownership, metadata and Location extension declarations);
+//! * newline-delimited JSON streams for diagnostics and log events
+//!   ([`Diagnostics::to_jsonl`] / [`Diagnostics::from_jsonl`],
+//!   [`LogEvent::to_jsonl`] / [`LogEvent::from_jsonl`]).
 //!
 //! The name comes from Latin *praeco* — herald.
 
@@ -20,6 +23,7 @@ pub mod channel;
 pub mod diagnostic;
 pub mod diagnostics;
 pub mod error;
+pub mod jsonl;
 pub mod level;
 pub mod location;
 pub mod log_event;
@@ -71,7 +75,8 @@ pub fn validate_profile(profile: &serde_json::Value) -> Vec<ValidationError> {
 }
 
 /// Validate a message against a list of registered profile fragments:
-/// source ownership, code namespace and metadata extension declarations.
+/// source ownership, code namespace and metadata and Location extension
+/// declarations.
 pub fn validate_with_registry(
     target: &str,
     input: &serde_json::Value,

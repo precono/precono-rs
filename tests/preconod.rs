@@ -1,0 +1,384 @@
+//! Integration tests for the `preconod` aggregator binary.
+
+mod common;
+
+use common::{path_str, suite_profiles, wait_until, TempDir};
+use precono::{encode_stream, to_otlp, to_sarif};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_preconod")
+}
+
+fn run_with_stdin(args: &[String], input: &str) -> Output {
+    let mut child = Command::new(bin())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn preconod");
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes()).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait preconod")
+}
+
+fn run_strs(args: &[&str], input: &str) -> Output {
+    let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+    run_with_stdin(&owned, input)
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().expect("exit code")
+}
+
+fn diagnostic(code_value: &str, severity: &str, message: &str, source: &str) -> Value {
+    json!({
+        "code": code_value,
+        "severity": severity,
+        "message": message,
+        "source": source
+    })
+}
+
+fn encode(messages: &[Value]) -> String {
+    encode_stream(
+        messages,
+        None,
+        Some("corr-1"),
+        Some("2026-12-29T02:00:00Z"),
+        0,
+    )
+    .expect("encode stream")
+}
+
+#[test]
+fn stdin_default_text_sink() {
+    let input = encode(&[
+        diagnostic("ACME_PARSE_ERROR", "error", "Unexpected token", "acme"),
+        json!({
+            "timestamp": "2026-12-29T02:00:00Z",
+            "channel": "acme.compile",
+            "level": "info",
+            "message": "Compiling"
+        }),
+    ]);
+    let output = run_with_stdin(&[], &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "error ACME_PARSE_ERROR: Unexpected token\ninfo acme.compile: Compiling\n"
+    );
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn input_files_and_jsonl_sarif_otlp_sinks() {
+    let dir = TempDir::new("preconod-sinks");
+    let first = [
+        diagnostic("ACME_PARSE_ERROR", "error", "Unexpected token", "acme"),
+        diagnostic("ACME_NOTICE", "info", "No range here", "acme"),
+    ];
+    let second = [diagnostic("ACME_WARN", "warning", "Careful", "acme")];
+    let first_path = dir.write("first.jsonl", &encode(&first));
+    let second_path = dir.write("second.jsonl", &encode(&second));
+
+    let jsonl_out = dir.join("out.jsonl");
+    let sarif_out = dir.join("out.sarif.json");
+    let otlp_out = dir.join("out.otlp.json");
+
+    let args: Vec<String> = vec![
+        "--input".into(),
+        path_str(&first_path),
+        "--input".into(),
+        path_str(&second_path),
+        "--sink".into(),
+        format!("jsonl://{}", path_str(&jsonl_out)),
+        "--sink".into(),
+        format!("sarif://{}", path_str(&sarif_out)),
+        "--sink".into(),
+        format!("otlp://{}", path_str(&otlp_out)),
+        "--sink".into(),
+        "text://stderr".into(),
+    ];
+    let output = run_with_stdin(&args, "");
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+
+    // text://stderr got one line per message in input order.
+    assert_eq!(
+        stderr(&output),
+        "error ACME_PARSE_ERROR: Unexpected token\ninfo ACME_NOTICE: No range here\nwarning ACME_WARN: Careful\n"
+    );
+
+    // jsonl:// got one canonical JSON message per line.
+    let jsonl_text = fs::read_to_string(&jsonl_out).expect("jsonl output");
+    let lines: Vec<&str> = jsonl_text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    let mut expected_values: Vec<Value> = Vec::new();
+    for message in first.iter().chain(second.iter()) {
+        let diagnostic = precono::Diagnostic::from_value(message).expect("diagnostic");
+        expected_values.push(diagnostic.to_value());
+    }
+    for (line, expected) in lines.iter().zip(expected_values.iter()) {
+        let parsed: Value = serde_json::from_str(line).expect("line JSON");
+        assert_eq!(&parsed, expected);
+        assert_eq!(*line, precono::canonical_json(expected));
+    }
+
+    // sarif:// and otlp:// match the projections of the collected diagnostics.
+    let payload = json!({"diagnostics": expected_values});
+    let sarif: Value = serde_json::from_str(&fs::read_to_string(&sarif_out).expect("sarif output"))
+        .expect("sarif JSON");
+    assert_eq!(sarif, to_sarif(&payload));
+    let otlp: Value = serde_json::from_str(&fs::read_to_string(&otlp_out).expect("otlp output"))
+        .expect("otlp JSON");
+    assert_eq!(otlp, to_otlp(&payload));
+}
+
+#[test]
+fn dedupe_drops_repeated_diagnostics_and_log_events() {
+    let log_event = json!({
+        "timestamp": "2026-12-29T02:00:00Z",
+        "channel": "acme.compile",
+        "level": "info",
+        "message": "Compiling"
+    });
+    let input = encode(&[
+        diagnostic("ACME_PARSE_ERROR", "error", "First copy", "acme"),
+        diagnostic(
+            "ACME_PARSE_ERROR",
+            "error",
+            "Same code, no location",
+            "acme",
+        ),
+        diagnostic("ACME_NOTICE", "info", "Unique", "acme"),
+        log_event.clone(),
+        log_event,
+    ]);
+    let output = run_strs(&["--dedupe", "--sink", "jsonl://stdout"], &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    let out_lines: Vec<Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("jsonl line"))
+        .collect();
+    assert_eq!(out_lines.len(), 3);
+    assert_eq!(out_lines[0]["message"], "First copy");
+    assert_eq!(out_lines[1]["code"], "ACME_NOTICE");
+    assert_eq!(out_lines[2]["channel"], "acme.compile");
+    assert!(
+        stderr(&output).contains("preconod: dedupe: 3 kept, 2 dropped"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn profile_registry_validation_and_strict_errors() {
+    let profiles = suite_profiles();
+    let dir = TempDir::new("preconod-registry");
+    let lifecycle_path = dir.write("lifecycle.json", &profiles["lifecycle"].to_string());
+
+    let unknown = encode(&[diagnostic(
+        "LIFECYCLE_OTHER",
+        "warning",
+        "Unknown",
+        "lifecycle",
+    )]);
+    let base_args: Vec<String> = vec![
+        "--profile".into(),
+        path_str(&lifecycle_path),
+        "--input".into(),
+        path_str(&dir.write("unknown.jsonl", &unknown)),
+    ];
+
+    // Without --strict-errors violations are reported but the exit code is 0.
+    let output = run_with_stdin(&base_args, "");
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(
+        stderr(&output).contains("/message/code [unknown_code]"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(
+        stdout(&output),
+        "warning LIFECYCLE_OTHER: Unknown\n",
+        "message is still forwarded"
+    );
+
+    let mut strict_args = base_args.clone();
+    strict_args.push("--strict-errors".into());
+    let output = run_with_stdin(&strict_args, "");
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("/message/code [unknown_code]"));
+
+    // --registry accepts a registry object with a profiles map.
+    let registry_path = dir.write(
+        "registry.json",
+        &json!({"profiles": {"lifecycle": profiles["lifecycle"]}}).to_string(),
+    );
+    let registry_args: Vec<String> = vec![
+        "--registry".into(),
+        path_str(&registry_path),
+        "--input".into(),
+        path_str(&dir.write("unknown-registry.jsonl", &unknown)),
+        "--strict-errors".into(),
+    ];
+    let output = run_with_stdin(&registry_args, "");
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("/message/code [unknown_code]"));
+
+    let deprecated = encode(&[diagnostic("LIFECYCLE_OLD", "warning", "Old", "lifecycle")]);
+    let deprecated_path = dir.write("deprecated.jsonl", &deprecated);
+    let output = run_with_stdin(
+        &[
+            "--profile".into(),
+            path_str(&lifecycle_path),
+            "--input".into(),
+            path_str(&deprecated_path),
+            "--strict-errors".into(),
+        ],
+        "",
+    );
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("/message/code [deprecated_code]"));
+
+    let alias = encode(&[diagnostic(
+        "LIFECYCLE_LEGACY",
+        "warning",
+        "Alias",
+        "lifecycle",
+    )]);
+    let alias_path = dir.write("alias.jsonl", &alias);
+    let output = run_with_stdin(
+        &[
+            "--profile".into(),
+            path_str(&lifecycle_path),
+            "--input".into(),
+            path_str(&alias_path),
+            "--strict-errors".into(),
+        ],
+        "",
+    );
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn invalid_input_lines_are_reported() {
+    let valid = encode(&[diagnostic("ACME_PARSE_ERROR", "error", "m", "acme")]);
+    let input = format!("{valid}{{not json}}\n");
+    let output = run_with_stdin(&[], &input);
+    assert_eq!(code(&output), 1);
+    assert_eq!(stdout(&output), "error ACME_PARSE_ERROR: m\n");
+    assert!(
+        stderr(&output).contains("invalid JSON"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn usage_errors_and_help() {
+    let output = run_strs(&["--sink", "bogus://stdout"], "");
+    assert_eq!(code(&output), 2);
+    assert!(
+        stderr(&output).contains("unknown sink scheme"),
+        "{}",
+        stderr(&output)
+    );
+
+    let output = run_strs(&["--nope"], "");
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("unknown option"));
+
+    let output = run_strs(&["--input"], "");
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("--input requires a value"));
+
+    let output = run_strs(&["--help"], "");
+    assert_eq!(code(&output), 0);
+    assert!(stdout(&output).contains("Usage: preconod"));
+}
+
+#[cfg(unix)]
+#[test]
+fn listen_on_unix_socket() {
+    use std::os::unix::net::UnixStream;
+
+    // A short directory and socket name keep the Unix socket path under the
+    // platform's sun_path limit.
+    let dir = TempDir::new("pl");
+    let socket = dir.join("s");
+    let out_path = dir.join("out.jsonl");
+    let input = encode(&[diagnostic(
+        "ACME_PARSE_ERROR",
+        "error",
+        "Unexpected token",
+        "acme",
+    )]);
+
+    let mut child = Command::new(bin())
+        .args([
+            "--listen",
+            &path_str(&socket),
+            "--sink",
+            &format!("jsonl://{}", path_str(&out_path)),
+            "--sink",
+            "text://stderr",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn preconod --listen");
+
+    if !wait_until(5000, || socket.exists()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("socket did not appear");
+    }
+
+    let mut stream = UnixStream::connect(&socket).expect("connect to preconod");
+    stream.write_all(input.as_bytes()).expect("write envelope");
+    stream
+        .shutdown(std::net::Shutdown::Write)
+        .expect("shutdown write");
+
+    let written = wait_until(5000, || {
+        fs::read_to_string(&out_path)
+            .map(|text| !text.trim().is_empty())
+            .unwrap_or(false)
+    });
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("wait preconod");
+    assert!(
+        written,
+        "output not written; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let content = fs::read_to_string(&out_path).expect("jsonl output");
+    let line = content.lines().next().expect("jsonl line");
+    let parsed: Value = serde_json::from_str(line).expect("line JSON");
+    assert_eq!(parsed["code"], "ACME_PARSE_ERROR");
+    assert_eq!(parsed["schema_version"], "0.3.0");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("error ACME_PARSE_ERROR: Unexpected token"),
+        "text://stderr did not receive the message"
+    );
+}

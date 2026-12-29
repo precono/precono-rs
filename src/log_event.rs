@@ -1,12 +1,13 @@
 //! A telemetry event emitted on a Precono channel.
 
+use crate::classification::Classification;
 use crate::error::{parse_json, ValidationError, ValidationErrors};
 use crate::level::Level;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-const KNOWN_KEYS: [&str; 11] = [
+const KNOWN_KEYS: [&str; 12] = [
     "schema_version",
     "timestamp",
     "channel",
@@ -14,6 +15,7 @@ const KNOWN_KEYS: [&str; 11] = [
     "message",
     "attributes",
     "correlation_id",
+    "classification",
     "@context",
     "@type",
     "@id",
@@ -32,6 +34,8 @@ pub struct LogEvent {
     pub attributes: Option<Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classification: Option<Classification>,
     #[serde(rename = "@context", skip_serializing_if = "Option::is_none")]
     pub jsonld_context: Option<Value>,
     #[serde(rename = "@type", skip_serializing_if = "Option::is_none")]
@@ -58,6 +62,17 @@ impl LogEvent {
                     ValidationError::new("/level", "enum").with_message(message)
                 ])
             })?;
+        let classification = object
+            .get("classification")
+            .and_then(Value::as_str)
+            .map(|raw| {
+                raw.parse::<Classification>().map_err(|message| {
+                    ValidationErrors(vec![
+                        ValidationError::new("/classification", "enum").with_message(message)
+                    ])
+                })
+            })
+            .transpose()?;
         let mut unmapped = BTreeMap::new();
         for (key, item) in object {
             if !KNOWN_KEYS.contains(&key.as_str()) {
@@ -95,6 +110,7 @@ impl LogEvent {
                 .get("correlation_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            classification,
             jsonld_context: object.get("@context").cloned(),
             jsonld_type: object.get("@type").cloned(),
             jsonld_id: object.get("@id").and_then(Value::as_str).map(str::to_owned),

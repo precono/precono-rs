@@ -4,55 +4,96 @@
 //! logging channels in multi-library toolchains. This crate is the Rust engine:
 //!
 //! * typed serde models for [`Diagnostic`], [`Location`], [`Channel`],
-//!   [`LogEvent`] and [`Diagnostics`];
+//!   [`LogEvent`], [`Diagnostics`], [`Provenance`] and [`StreamEnvelope`];
 //! * schema-driven validation against the JSON Schema contract embedded from
 //!   the [`precono-schema`](https://github.com/precono/precono-schema)
 //!   repository (the same schema every other runtime uses);
 //! * parse / serialize with `schema_version` defaults and unknown-field
 //!   preservation in `unmapped`;
 //! * profile fragment lint and profile-registry validation (code namespace
-//!   ownership, metadata and Location extension declarations);
+//!   ownership, metadata and Location extension declarations) in normal and
+//!   strict (unknown/deprecated code) modes;
+//! * policy parsing and evaluation ([`parse_policy`], [`evaluate_policy`],
+//!   [`apply_policy`]);
+//! * derived computations: content keys ([`content_key`]), baselines
+//!   ([`Baseline`]), multiplicity escalation ([`escalate_multiplicity`]),
+//!   profile digests ([`profile_digest`]) and in-toto attestations
+//!   ([`attestation`]);
+//! * export projections: [`to_sarif`], [`to_lsp`], [`to_lsp_code_actions`],
+//!   [`to_otlp`];
+//! * stream helpers: [`encode_stream`], [`decode_stream`],
+//!   [`sink_from_env`], [`correlation_id_from_env`];
+//! * classification / redaction helpers ([`Classification`],
+//!   [`Applicability`]);
 //! * newline-delimited JSON streams for diagnostics and log events
 //!   ([`Diagnostics::to_jsonl`] / [`Diagnostics::from_jsonl`],
 //!   [`LogEvent::to_jsonl`] / [`LogEvent::from_jsonl`]).
 //!
 //! The name comes from Latin *praeco* — herald.
 
+// Allow the shared CLI support helper (included by the binaries and, for unit
+// tests, by this crate) to refer to the crate as `::precono`.
+extern crate self as precono;
+
 pub mod canonical;
 pub mod channel;
+pub mod classification;
+pub mod datetime;
+pub mod derived;
 pub mod diagnostic;
 pub mod diagnostics;
 pub mod error;
+pub mod fix;
 pub mod jsonl;
 pub mod level;
 pub mod location;
 pub mod log_event;
+pub mod policy;
 pub mod position;
+pub mod projections;
+pub mod provenance;
 pub mod range;
 pub mod registry;
 pub mod related_diagnostic;
 pub mod schema;
 pub mod severity;
+pub mod sha256;
 pub mod status;
+pub mod stream;
+pub mod stream_envelope;
 
 pub use canonical::canonical_json;
 pub use channel::Channel;
+pub use classification::{Applicability, Classification};
+pub use derived::{
+    attestation, content_key, escalate_multiplicity, filter_by_artifacts, profile_digest, Baseline,
+    BaselineDiff,
+};
 pub use diagnostic::Diagnostic;
 pub use diagnostics::Diagnostics;
 pub use error::{ValidationError, ValidationErrors};
+pub use fix::{Fix, FixEdit};
 pub use level::Level;
 pub use location::Location;
 pub use log_event::LogEvent;
+pub use policy::{
+    apply_policy, evaluate_policy, parse_filter, parse_policy, parse_routing, Decision, Filter,
+    Policy, Routing, Selector,
+};
 pub use position::Position;
+pub use projections::{to_lsp, to_lsp_code_actions, to_otlp, to_sarif};
+pub use provenance::{InputDigest, Provenance, ProvenanceTool};
 pub use range::Range;
-pub use registry::Registry;
+pub use registry::{describe_profile, Registry};
 pub use related_diagnostic::RelatedDiagnostic;
 pub use schema::SchemaSet;
 pub use severity::Severity;
 pub use status::Status;
+pub use stream::{correlation_id_from_env, decode_stream, encode_stream, sink_from_env};
+pub use stream_envelope::{Message, StreamEnvelope};
 
 /// The Precono schema version this crate implements.
-pub const SCHEMA_VERSION: &str = "0.2.0";
+pub const SCHEMA_VERSION: &str = "0.3.0";
 
 /// The shared schema vocabulary, loaded once on first use.
 pub fn schema() -> &'static SchemaSet {
@@ -63,7 +104,7 @@ pub fn schema() -> &'static SchemaSet {
 /// Validate a JSON value against a Precono target schema.
 ///
 /// `target` is one of `diagnostic`, `location`, `channel`, `log_event`,
-/// `diagnostics` or `profile`.
+/// `diagnostics`, `provenance`, `stream_envelope`, `policy` or `profile`.
 pub fn validate(target: &str, input: &serde_json::Value) -> Vec<ValidationError> {
     schema().validate_target(target, input)
 }
@@ -86,3 +127,23 @@ pub fn validate_with_registry(
     errors.extend(schema().registry_errors(target, input, profiles));
     errors
 }
+
+/// Validate a message against registered profile fragments in strict mode:
+/// everything [`validate_with_registry`] checks plus `unknown_code` and
+/// `deprecated_code` for diagnostics whose source profile declares a
+/// non-empty `codes` map.
+pub fn validate_with_registry_strict(
+    target: &str,
+    input: &serde_json::Value,
+    profiles: &[serde_json::Value],
+) -> Vec<ValidationError> {
+    let mut errors = validate_with_registry(target, input, profiles);
+    errors.extend(schema().registry_strict_errors(target, input, profiles));
+    errors
+}
+
+/// CLI support helpers: compiled only for unit tests (the binaries include
+/// the same file directly).
+#[cfg(test)]
+#[path = "cli_support.rs"]
+mod cli_support;

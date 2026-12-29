@@ -50,7 +50,7 @@ fn diagnostics_canonicalizes_each_line() {
     let line = stream.trim_end_matches('\n');
 
     assert!(line.starts_with(r#"{"code":"ACME_PARSE_ERROR""#));
-    assert!(line.contains(r#""schema_version":"0.2.0""#));
+    assert!(line.contains(&format!("\"schema_version\":\"{SCHEMA_VERSION}\"")));
     let parsed: Value = serde_json::from_str(line).expect("line is JSON");
     assert_eq!(canonical_json(&parsed), line);
 }
@@ -61,6 +61,7 @@ fn diagnostics_accepts_collection_array_hashes_and_single() {
     let collection = Diagnostics {
         schema_version: SCHEMA_VERSION.to_string(),
         diagnostics: vec![one.clone()],
+        provenance: None,
         jsonld_context: None,
         jsonld_type: None,
         jsonld_id: None,

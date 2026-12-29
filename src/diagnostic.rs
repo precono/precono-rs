@@ -1,7 +1,9 @@
 //! The `Diagnostic` message: an error, warning, info or hint emitted as API
 //! data.
 
+use crate::classification::Classification;
 use crate::error::{parse_json, ValidationError, ValidationErrors};
+use crate::fix::Fix;
 use crate::location::Location;
 use crate::related_diagnostic::RelatedDiagnostic;
 use crate::severity::Severity;
@@ -10,13 +12,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-const KNOWN_KEYS: [&str; 15] = [
+const KNOWN_KEYS: [&str; 17] = [
     "schema_version",
     "code",
     "severity",
     "message",
     "source",
     "status",
+    "classification",
+    "fix",
     "location",
     "notes",
     "related",
@@ -37,6 +41,10 @@ pub struct Diagnostic {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classification: Option<Classification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<Fix>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<Location>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,6 +98,18 @@ impl Diagnostic {
                 })
             })
             .transpose()?;
+        let classification = object
+            .get("classification")
+            .and_then(Value::as_str)
+            .map(|raw| {
+                raw.parse::<Classification>().map_err(|message| {
+                    ValidationErrors(vec![
+                        ValidationError::new("/classification", "enum").with_message(message)
+                    ])
+                })
+            })
+            .transpose()?;
+        let fix = object.get("fix").map(Fix::from_value).transpose()?;
         let location = object
             .get("location")
             .map(Location::from_value)
@@ -143,6 +163,8 @@ impl Diagnostic {
                 .expect("validated source")
                 .to_owned(),
             status,
+            classification,
+            fix,
             location,
             notes,
             related,

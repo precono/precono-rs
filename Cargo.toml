@@ -1,0 +1,17 @@
+[package]
+name = "precono"
+version = "0.1.0"
+edition = "2021"
+authors = ["Ribose Inc. <open.source@ribose.com>"]
+license = "MIT"
+description = "Precono engine: schema-driven diagnostics and logging-channel message contract"
+repository = "https://github.com/precono/precono-rs"
+homepage = "https://precono.org/"
+readme = "README.md"
+keywords = ["diagnostics", "logging", "schema", "metanorma"]
+categories = ["data-structures", "encoding"]
+
+[dependencies]
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

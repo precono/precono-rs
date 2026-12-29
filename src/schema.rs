@@ -1,0 +1,494 @@
+//! Schema-driven validation engine for the Precono JSON Schema subset.
+//!
+//! The schema documents are embedded at compile time from the
+//! `precono-schema/` submodule, so validation always uses the single source
+//! of truth shared with the other runtimes.
+
+use crate::error::ValidationError;
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+const DIAGNOSTIC_SCHEMA: &str = include_str!("../precono-schema/schema/diagnostic.schema.json");
+const LOCATION_SCHEMA: &str = include_str!("../precono-schema/schema/location.schema.json");
+const CHANNEL_SCHEMA: &str = include_str!("../precono-schema/schema/channel.schema.json");
+const LOG_EVENT_SCHEMA: &str = include_str!("../precono-schema/schema/log_event.schema.json");
+const DIAGNOSTICS_SCHEMA: &str = include_str!("../precono-schema/schema/diagnostics.schema.json");
+const PROFILE_SCHEMA: &str = include_str!("../precono-schema/schema/profile.schema.json");
+const ENUMS_JSON: &str = include_str!("../precono-schema/schema/enums.json");
+
+fn parse_embedded(source: &str) -> serde_json::Value {
+    serde_json::from_str(source).expect("embedded Precono schema is valid JSON")
+}
+
+/// The loaded schema documents and shared vocabulary.
+#[derive(Debug, Clone)]
+pub struct SchemaSet {
+    documents: BTreeMap<String, serde_json::Value>,
+    files: BTreeMap<String, serde_json::Value>,
+    enums: serde_json::Value,
+}
+
+impl Default for SchemaSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SchemaSet {
+    pub fn new() -> Self {
+        let mut documents = BTreeMap::new();
+        documents.insert("diagnostic".to_string(), parse_embedded(DIAGNOSTIC_SCHEMA));
+        documents.insert("location".to_string(), parse_embedded(LOCATION_SCHEMA));
+        documents.insert("channel".to_string(), parse_embedded(CHANNEL_SCHEMA));
+        documents.insert("log_event".to_string(), parse_embedded(LOG_EVENT_SCHEMA));
+        documents.insert(
+            "diagnostics".to_string(),
+            parse_embedded(DIAGNOSTICS_SCHEMA),
+        );
+        documents.insert("profile".to_string(), parse_embedded(PROFILE_SCHEMA));
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "diagnostic.schema.json".to_string(),
+            documents["diagnostic"].clone(),
+        );
+        files.insert(
+            "location.schema.json".to_string(),
+            documents["location"].clone(),
+        );
+        files.insert(
+            "channel.schema.json".to_string(),
+            documents["channel"].clone(),
+        );
+        files.insert(
+            "log_event.schema.json".to_string(),
+            documents["log_event"].clone(),
+        );
+        files.insert(
+            "diagnostics.schema.json".to_string(),
+            documents["diagnostics"].clone(),
+        );
+        files.insert(
+            "profile.schema.json".to_string(),
+            documents["profile"].clone(),
+        );
+
+        Self {
+            documents,
+            files,
+            enums: parse_embedded(ENUMS_JSON),
+        }
+    }
+
+    /// The schema version from `enums.json`.
+    pub fn schema_version(&self) -> &str {
+        self.enums
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(crate::SCHEMA_VERSION)
+    }
+
+    /// The values of a shared enum vocabulary (`severity`, `level`, `status`).
+    pub fn enum_values(&self, name: &str) -> Vec<&str> {
+        self.enums
+            .get("enums")
+            .and_then(|enums| enums.get(name))
+            .and_then(|entry| entry.get("values"))
+            .and_then(serde_json::Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Validate `input` against the schema for `target`.
+    pub fn validate_target(&self, target: &str, input: &serde_json::Value) -> Vec<ValidationError> {
+        match self.documents.get(target) {
+            Some(document) => {
+                let mut errors = Vec::new();
+                self.validate_node(document, input, "", &mut errors);
+                errors
+            }
+            None => vec![ValidationError::new("", "unknown_target")],
+        }
+    }
+
+    /// Validate a profile fragment: metaschema plus namespace ownership lint.
+    pub fn validate_profile(&self, profile: &serde_json::Value) -> Vec<ValidationError> {
+        if !profile.is_object() {
+            return vec![ValidationError::new("", "type")];
+        }
+        let mut errors = self.validate_target("profile", profile);
+        errors.extend(profile_lint(profile));
+        errors
+    }
+
+    /// Profile-registry checks for a diagnostic input: source ownership, code
+    /// namespace and metadata extension declarations.
+    pub fn registry_errors(
+        &self,
+        target: &str,
+        input: &serde_json::Value,
+        profiles: &[serde_json::Value],
+    ) -> Vec<ValidationError> {
+        let mut errors = Vec::new();
+        if target != "diagnostic" {
+            return errors;
+        }
+        let Some(input_obj) = input.as_object() else {
+            return errors;
+        };
+
+        let mut by_source: BTreeMap<String, &serde_json::Map<String, serde_json::Value>> =
+            BTreeMap::new();
+        let mut extensions: BTreeMap<String, &serde_json::Value> = BTreeMap::new();
+        for profile in profiles {
+            let Some(profile_obj) = profile.as_object() else {
+                continue;
+            };
+            if let Some(source) = profile_obj
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+            {
+                by_source.insert(source.to_string(), profile_obj);
+            }
+            if let Some(serde_json::Value::Object(declared)) = profile_obj.get("extensions") {
+                for (key, declaration) in declared {
+                    extensions.insert(key.clone(), declaration);
+                }
+            }
+        }
+
+        let source = input_obj
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        match by_source.get(source) {
+            None => errors.push(ValidationError::new("/source", "unregistered_source")),
+            Some(profile) => {
+                let mut prefixes = Vec::new();
+                if let Some(serde_json::Value::Array(list)) = profile.get("code_prefixes") {
+                    for item in list {
+                        if let Some(prefix) = item.as_str() {
+                            prefixes.push(prefix.to_string());
+                        }
+                    }
+                }
+                prefixes.push(format!("{}_", source.to_uppercase()));
+                if let Some(code) = input_obj.get("code").and_then(serde_json::Value::as_str) {
+                    if !prefixes.iter().any(|prefix| code.starts_with(prefix)) {
+                        errors.push(ValidationError::new("/code", "namespace"));
+                    }
+                }
+            }
+        }
+
+        if let Some(serde_json::Value::Object(metadata)) = input_obj.get("metadata") {
+            for (key, value) in metadata {
+                if !is_extension_key(key) {
+                    continue;
+                }
+                match extensions.get(key) {
+                    None => errors.push(ValidationError::new(
+                        format!("/metadata/{key}"),
+                        "undeclared_extension",
+                    )),
+                    Some(declaration) => {
+                        let declared_type = declaration
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        if !type_matches(declared_type, value) {
+                            errors.push(ValidationError::new(format!("/metadata/{key}"), "type"));
+                        }
+                    }
+                }
+            }
+        }
+
+        errors
+    }
+
+    fn validate_node(
+        &self,
+        schema: &serde_json::Value,
+        value: &serde_json::Value,
+        pointer: &str,
+        errors: &mut Vec<ValidationError>,
+    ) {
+        let Some(schema_obj) = schema.as_object() else {
+            return;
+        };
+
+        if let Some(reference) = schema_obj.get("$ref").and_then(serde_json::Value::as_str) {
+            if let Some(target_schema) = self.files.get(reference) {
+                self.validate_node(target_schema, value, pointer, errors);
+            }
+            return;
+        }
+
+        if let Some(schema_type) = schema_obj.get("type") {
+            let matches = match schema_type {
+                serde_json::Value::String(single) => type_matches(single, value),
+                serde_json::Value::Array(types) => types
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .any(|candidate| type_matches(candidate, value)),
+                _ => true,
+            };
+            if !matches {
+                errors.push(ValidationError::new(pointer, "type"));
+                return;
+            }
+        }
+
+        if let Some(serde_json::Value::Array(allowed)) = schema_obj.get("enum") {
+            if !allowed.contains(value) {
+                errors.push(ValidationError::new(pointer, "enum"));
+            }
+        }
+
+        if let serde_json::Value::Object(map) = value {
+            self.validate_object(schema_obj, map, pointer, errors);
+        }
+
+        if let (serde_json::Value::Array(items), Some(item_schema)) =
+            (value, schema_obj.get("items"))
+        {
+            if item_schema.is_object() {
+                for (index, item) in items.iter().enumerate() {
+                    self.validate_node(item_schema, item, &format!("{pointer}/{index}"), errors);
+                }
+            }
+        }
+
+        if let serde_json::Value::String(text) = value {
+            if let Some(min_length) = schema_obj
+                .get("minLength")
+                .and_then(serde_json::Value::as_u64)
+            {
+                if (text.chars().count() as u64) < min_length {
+                    errors.push(ValidationError::new(pointer, "minLength"));
+                }
+            }
+            if let Some(pattern) = schema_obj
+                .get("pattern")
+                .and_then(serde_json::Value::as_str)
+            {
+                if !pattern_matches(pattern, text) {
+                    errors.push(ValidationError::new(pointer, "pattern"));
+                }
+            }
+            if schema_obj.get("format").and_then(serde_json::Value::as_str) == Some("date-time")
+                && !is_rfc3339(text)
+            {
+                errors.push(ValidationError::new(pointer, "format"));
+            }
+        }
+
+        if let serde_json::Value::Number(number) = value {
+            if let Some(minimum) = schema_obj
+                .get("minimum")
+                .and_then(serde_json::Value::as_f64)
+            {
+                if number.as_f64().is_some_and(|value| value < minimum) {
+                    errors.push(ValidationError::new(pointer, "minimum"));
+                }
+            }
+        }
+    }
+
+    fn validate_object(
+        &self,
+        schema: &serde_json::Map<String, serde_json::Value>,
+        value: &serde_json::Map<String, serde_json::Value>,
+        pointer: &str,
+        errors: &mut Vec<ValidationError>,
+    ) {
+        if let Some(min_properties) = schema
+            .get("minProperties")
+            .and_then(serde_json::Value::as_u64)
+        {
+            if (value.len() as u64) < min_properties {
+                errors.push(ValidationError::new(pointer, "minProperties"));
+            }
+        }
+        if let Some(serde_json::Value::Array(required)) = schema.get("required") {
+            for property in required.iter().filter_map(serde_json::Value::as_str) {
+                if !value.contains_key(property) {
+                    errors.push(ValidationError::new(
+                        format!("{pointer}/{property}"),
+                        "required",
+                    ));
+                }
+            }
+        }
+        let properties = schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object);
+        if let Some(properties) = properties {
+            for (property, property_schema) in properties {
+                if let Some(sub_value) = value.get(property) {
+                    self.validate_node(
+                        property_schema,
+                        sub_value,
+                        &format!("{pointer}/{property}"),
+                        errors,
+                    );
+                }
+            }
+        }
+        match schema.get("additionalProperties") {
+            Some(serde_json::Value::Bool(false)) => {
+                for key in value.keys() {
+                    if !properties.is_some_and(|props| props.contains_key(key)) {
+                        errors.push(ValidationError::new(
+                            format!("{pointer}/{key}"),
+                            "additionalProperties",
+                        ));
+                    }
+                }
+            }
+            Some(extra @ serde_json::Value::Object(_)) => {
+                for (key, sub_value) in value {
+                    if properties.is_some_and(|props| props.contains_key(key)) {
+                        continue;
+                    }
+                    self.validate_node(extra, sub_value, &format!("{pointer}/{key}"), errors);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn profile_lint(profile: &serde_json::Value) -> Vec<ValidationError> {
+    let mut errors = Vec::new();
+    let Some(profile_obj) = profile.as_object() else {
+        return errors;
+    };
+
+    let name = profile_obj
+        .get("profile")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let source = profile_obj
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+
+    let mut prefixes: Vec<String> = Vec::new();
+    if let Some(serde_json::Value::Array(list)) = profile_obj.get("code_prefixes") {
+        for item in list {
+            if let Some(prefix) = item.as_str() {
+                prefixes.push(prefix.to_string());
+            }
+        }
+    }
+    prefixes.push(format!("{}_", source.to_uppercase()));
+
+    if let Some(serde_json::Value::Object(codes)) = profile_obj.get("codes") {
+        for code in codes.keys() {
+            if !prefixes.iter().any(|prefix| code.starts_with(prefix)) {
+                errors.push(ValidationError::new(format!("/codes/{code}"), "namespace"));
+            }
+        }
+    }
+
+    if let Some(serde_json::Value::Object(extensions)) = profile_obj.get("extensions") {
+        for key in extensions.keys() {
+            if !is_profile_extension_key(key, name) {
+                errors.push(ValidationError::new(
+                    format!("/extensions/{key}"),
+                    "namespace",
+                ));
+            }
+        }
+    }
+
+    if let Some(serde_json::Value::Array(channels)) = profile_obj.get("channels") {
+        for (index, channel) in channels.iter().enumerate() {
+            let Some(channel_obj) = channel.as_object() else {
+                continue;
+            };
+            if let Some(channel_name) = channel_obj.get("name").and_then(serde_json::Value::as_str)
+            {
+                let first = channel_name.split('.').next().unwrap_or("");
+                if first != source && first != name {
+                    errors.push(ValidationError::new(
+                        format!("/channels/{index}/name"),
+                        "namespace",
+                    ));
+                }
+            }
+            if let Some(serde_json::Value::String(channel_source)) = channel_obj.get("source") {
+                if channel_source != source {
+                    errors.push(ValidationError::new(
+                        format!("/channels/{index}/source"),
+                        "const",
+                    ));
+                }
+            }
+        }
+    }
+
+    errors
+}
+
+fn type_matches(schema_type: &str, value: &serde_json::Value) -> bool {
+    match schema_type {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn pattern_matches(pattern: &str, value: &str) -> bool {
+    regex::Regex::new(pattern).is_ok_and(|compiled| compiled.is_match(value))
+}
+
+fn is_rfc3339(value: &str) -> bool {
+    static DATE_TIME: OnceLock<regex::Regex> = OnceLock::new();
+    DATE_TIME
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})$",
+            )
+            .expect("date-time regex compiles")
+        })
+        .is_match(value)
+}
+
+fn is_attr_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {
+            chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+fn is_extension_key(key: &str) -> bool {
+    match key.split_once('.') {
+        Some((prefix, attribute)) => is_attr_name(prefix) && is_attr_name(attribute),
+        None => false,
+    }
+}
+
+fn is_profile_extension_key(key: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    key.strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('.'))
+        .is_some_and(is_attr_name)
+}

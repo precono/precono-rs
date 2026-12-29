@@ -6,12 +6,25 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const KNOWN_KEYS: [&str; 3] = ["schema_version", "diagnostics", "unmapped"];
+const KNOWN_KEYS: [&str; 6] = [
+    "schema_version",
+    "diagnostics",
+    "@context",
+    "@type",
+    "@id",
+    "unmapped",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Diagnostics {
     pub schema_version: String,
     pub diagnostics: Vec<Diagnostic>,
+    #[serde(rename = "@context", skip_serializing_if = "Option::is_none")]
+    pub jsonld_context: Option<Value>,
+    #[serde(rename = "@type", skip_serializing_if = "Option::is_none")]
+    pub jsonld_type: Option<Value>,
+    #[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
+    pub jsonld_id: Option<String>,
     #[serde(flatten)]
     pub unmapped: BTreeMap<String, Value>,
 }
@@ -53,6 +66,9 @@ impl Diagnostics {
                 .unwrap_or(crate::SCHEMA_VERSION)
                 .to_owned(),
             diagnostics,
+            jsonld_context: object.get("@context").cloned(),
+            jsonld_type: object.get("@type").cloned(),
+            jsonld_id: object.get("@id").and_then(Value::as_str).map(str::to_owned),
             unmapped,
         })
     }

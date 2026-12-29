@@ -15,6 +15,7 @@
 //!
 //! The name comes from Latin *praeco* — herald.
 
+pub mod canonical;
 pub mod channel;
 pub mod diagnostic;
 pub mod diagnostics;
@@ -22,13 +23,15 @@ pub mod error;
 pub mod level;
 pub mod location;
 pub mod log_event;
+pub mod position;
+pub mod range;
 pub mod registry;
 pub mod related_diagnostic;
 pub mod schema;
 pub mod severity;
-pub mod span;
 pub mod status;
 
+pub use canonical::canonical_json;
 pub use channel::Channel;
 pub use diagnostic::Diagnostic;
 pub use diagnostics::Diagnostics;
@@ -36,15 +39,16 @@ pub use error::{ValidationError, ValidationErrors};
 pub use level::Level;
 pub use location::Location;
 pub use log_event::LogEvent;
+pub use position::Position;
+pub use range::Range;
 pub use registry::Registry;
 pub use related_diagnostic::RelatedDiagnostic;
 pub use schema::SchemaSet;
 pub use severity::Severity;
-pub use span::Span;
 pub use status::Status;
 
 /// The Precono schema version this crate implements.
-pub const SCHEMA_VERSION: &str = "0.1.0";
+pub const SCHEMA_VERSION: &str = "0.2.0";
 
 /// The shared schema vocabulary, loaded once on first use.
 pub fn schema() -> &'static SchemaSet {

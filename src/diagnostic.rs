@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-const KNOWN_KEYS: [&str; 12] = [
+const KNOWN_KEYS: [&str; 15] = [
     "schema_version",
     "code",
     "severity",
@@ -22,6 +22,9 @@ const KNOWN_KEYS: [&str; 12] = [
     "related",
     "correlation_id",
     "metadata",
+    "@context",
+    "@type",
+    "@id",
     "unmapped",
 ];
 
@@ -44,6 +47,12 @@ pub struct Diagnostic {
     pub correlation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Map<String, Value>>,
+    #[serde(rename = "@context", skip_serializing_if = "Option::is_none")]
+    pub jsonld_context: Option<Value>,
+    #[serde(rename = "@type", skip_serializing_if = "Option::is_none")]
+    pub jsonld_type: Option<Value>,
+    #[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
+    pub jsonld_id: Option<String>,
     /// Unknown top-level fields preserved verbatim; serialized back at the top
     /// level.
     #[serde(flatten)]
@@ -142,6 +151,9 @@ impl Diagnostic {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             metadata: object.get("metadata").and_then(Value::as_object).cloned(),
+            jsonld_context: object.get("@context").cloned(),
+            jsonld_type: object.get("@type").cloned(),
+            jsonld_id: object.get("@id").and_then(Value::as_str).map(str::to_owned),
             unmapped,
         })
     }

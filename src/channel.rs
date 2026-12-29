@@ -6,12 +6,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-const KNOWN_KEYS: [&str; 6] = [
+const KNOWN_KEYS: [&str; 9] = [
     "schema_version",
     "name",
     "level",
     "source",
     "description",
+    "@context",
+    "@type",
+    "@id",
     "unmapped",
 ];
 
@@ -23,6 +26,12 @@ pub struct Channel {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(rename = "@context", skip_serializing_if = "Option::is_none")]
+    pub jsonld_context: Option<Value>,
+    #[serde(rename = "@type", skip_serializing_if = "Option::is_none")]
+    pub jsonld_type: Option<Value>,
+    #[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
+    pub jsonld_id: Option<String>,
     #[serde(flatten)]
     pub unmapped: BTreeMap<String, Value>,
 }
@@ -72,6 +81,9 @@ impl Channel {
                 .get("description")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            jsonld_context: object.get("@context").cloned(),
+            jsonld_type: object.get("@type").cloned(),
+            jsonld_id: object.get("@id").and_then(Value::as_str).map(str::to_owned),
             unmapped,
         })
     }

@@ -109,7 +109,7 @@ impl SchemaSet {
         match self.documents.get(target) {
             Some(document) => {
                 let mut errors = Vec::new();
-                self.validate_node(document, input, "", &mut errors);
+                self.validate_node(document, input, "", document, &mut errors);
                 errors
             }
             None => vec![ValidationError::new("", "unknown_target")],
@@ -217,6 +217,7 @@ impl SchemaSet {
         schema: &serde_json::Value,
         value: &serde_json::Value,
         pointer: &str,
+        root: &serde_json::Value,
         errors: &mut Vec<ValidationError>,
     ) {
         let Some(schema_obj) = schema.as_object() else {
@@ -224,8 +225,12 @@ impl SchemaSet {
         };
 
         if let Some(reference) = schema_obj.get("$ref").and_then(serde_json::Value::as_str) {
-            if let Some(target_schema) = self.files.get(reference) {
-                self.validate_node(target_schema, value, pointer, errors);
+            if let Some(fragment) = reference.strip_prefix('#') {
+                if let Some(target_schema) = resolve_fragment(root, fragment) {
+                    self.validate_node(target_schema, value, pointer, root, errors);
+                }
+            } else if let Some(target_schema) = self.files.get(reference) {
+                self.validate_node(target_schema, value, pointer, target_schema, errors);
             }
             return;
         }
@@ -252,7 +257,7 @@ impl SchemaSet {
         }
 
         if let serde_json::Value::Object(map) = value {
-            self.validate_object(schema_obj, map, pointer, errors);
+            self.validate_object(schema_obj, map, pointer, root, errors);
         }
 
         if let (serde_json::Value::Array(items), Some(item_schema)) =
@@ -260,7 +265,13 @@ impl SchemaSet {
         {
             if item_schema.is_object() {
                 for (index, item) in items.iter().enumerate() {
-                    self.validate_node(item_schema, item, &format!("{pointer}/{index}"), errors);
+                    self.validate_node(
+                        item_schema,
+                        item,
+                        &format!("{pointer}/{index}"),
+                        root,
+                        errors,
+                    );
                 }
             }
         }
@@ -306,6 +317,7 @@ impl SchemaSet {
         schema: &serde_json::Map<String, serde_json::Value>,
         value: &serde_json::Map<String, serde_json::Value>,
         pointer: &str,
+        root: &serde_json::Value,
         errors: &mut Vec<ValidationError>,
     ) {
         if let Some(min_properties) = schema
@@ -336,6 +348,7 @@ impl SchemaSet {
                         property_schema,
                         sub_value,
                         &format!("{pointer}/{property}"),
+                        root,
                         errors,
                     );
                 }
@@ -357,7 +370,7 @@ impl SchemaSet {
                     if properties.is_some_and(|props| props.contains_key(key)) {
                         continue;
                     }
-                    self.validate_node(extra, sub_value, &format!("{pointer}/{key}"), errors);
+                    self.validate_node(extra, sub_value, &format!("{pointer}/{key}"), root, errors);
                 }
             }
             _ => {}
@@ -436,6 +449,18 @@ fn profile_lint(profile: &serde_json::Value) -> Vec<ValidationError> {
     }
 
     errors
+}
+
+fn resolve_fragment<'a>(
+    root: &'a serde_json::Value,
+    fragment: &str,
+) -> Option<&'a serde_json::Value> {
+    let mut node = root;
+    for raw in fragment.split('/').filter(|part| !part.is_empty()) {
+        let token = raw.replace("~1", "/").replace("~0", "~");
+        node = node.as_object()?.get(&token)?;
+    }
+    Some(node)
 }
 
 fn type_matches(schema_type: &str, value: &serde_json::Value) -> bool {

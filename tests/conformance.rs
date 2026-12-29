@@ -75,6 +75,10 @@ fn parse_and_unmapped(target: &str, input: &Value) -> (Value, Value) {
             let model = LogEvent::from_value(input).expect("log event parses");
             (model.to_value(), as_value(&model.unmapped))
         }
+        "location" => {
+            let model = Location::from_value(input).expect("location parses");
+            (model.to_value(), as_value(&model.unmapped))
+        }
         "diagnostics" => {
             let model = Diagnostics::from_value(input).expect("diagnostics parses");
             (model.to_value(), as_value(&model.unmapped))
@@ -157,6 +161,37 @@ fn unmapped_cases() {
         let (serialized, unmapped) = parse_and_unmapped(target, input);
         assert_eq!(&unmapped, &case["unmapped"], "{id}: unmapped mismatch");
         assert_eq!(&serialized, &case["output"], "{id}: serialize mismatch");
+    }
+}
+
+#[test]
+fn jsonld_cases() {
+    let doc = load("vectors/jsonld.json");
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let target = case["target"].as_str().unwrap();
+        let input = &case["input"];
+        let output = &case["output"];
+        let (serialized, unmapped) = parse_and_unmapped(target, input);
+        assert_eq!(
+            &unmapped,
+            &serde_json::json!({}),
+            "{id}: JSON-LD keywords must not be captured in unmapped"
+        );
+        assert_eq!(&serialized, output, "{id}: parse -> serialize mismatch");
+        let again = parse_target(target, output)
+            .unwrap_or_else(|errors| panic!("{id}: re-parse failed: {errors}"));
+        assert_eq!(&again, output, "{id}: jsonld roundtrip not idempotent");
+    }
+}
+
+#[test]
+fn canonical_cases() {
+    let doc = load("vectors/canonical.json");
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let actual = precono::canonical_json(&case["input"]);
+        assert_eq!(actual, case["output"].as_str().unwrap(), "{id}");
     }
 }
 
@@ -278,10 +313,7 @@ fn profile_cases() {
 fn registry_aggregates_profiles() {
     let doc = load("vectors/profiles.json");
     let profiles = doc["profiles"].as_object().unwrap();
-    let registry = Registry::new(vec![
-        profiles["acme"].clone(),
-        profiles["globex"].clone(),
-    ]);
+    let registry = Registry::new(vec![profiles["acme"].clone(), profiles["globex"].clone()]);
 
     assert_eq!(registry.sources(), vec!["acme", "globex"]);
     assert!(registry.codes().contains_key("ACME_PARSE_ERROR"));

@@ -5,7 +5,7 @@ diagnostics and logging channels in multi-library toolchains.
 
 The crate is named `precono` and provides:
 
-- serde models: `Diagnostic`, `Location`, `Span`, `RelatedDiagnostic`,
+- serde models: `Diagnostic`, `Location`, `Range (positions)`, `RelatedDiagnostic`,
   `Channel`, `LogEvent`, `Diagnostics`, plus the `Severity`, `Level` and
   `Status` vocabularies;
 - schema-driven validation against the JSON Schema contract embedded from the
@@ -47,7 +47,7 @@ fn main() {
 
     // Validated parse: defaults schema_version, captures unknown fields in unmapped.
     let diagnostic = Diagnostic::from_value(&input).unwrap();
-    assert_eq!(diagnostic.schema_version, "0.1.0");
+    assert_eq!(diagnostic.schema_version, "0.2.0");
     println!("{}", diagnostic.to_json());
 }
 ```
@@ -89,3 +89,13 @@ settings and release through the workflow.
 ## License
 
 MIT
+
+## Schema 0.2
+
+- `Location` is an abstract, platform-neutral locator: `artifact` (RFC 3986 URI
+  reference), `range` of `Position`s (`offset` 0-based Unicode scalar values;
+  `line`/`column` 1-based), `pointer` and `pointer_scheme`, `symbol`, `context`,
+  plus namespaced extension attributes preserved in `Location.unmapped`.
+- JSON-LD keywords `@context`, `@type`, `@id` are accepted as first-class
+  fields (`jsonld_context`, `jsonld_type`, `jsonld_id`).
+- `precono::canonical_json` implements RFC 8785 (JCS).

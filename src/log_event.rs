@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-const KNOWN_KEYS: [&str; 8] = [
+const KNOWN_KEYS: [&str; 11] = [
     "schema_version",
     "timestamp",
     "channel",
@@ -14,6 +14,9 @@ const KNOWN_KEYS: [&str; 8] = [
     "message",
     "attributes",
     "correlation_id",
+    "@context",
+    "@type",
+    "@id",
     "unmapped",
 ];
 
@@ -29,6 +32,12 @@ pub struct LogEvent {
     pub attributes: Option<Map<String, Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
+    #[serde(rename = "@context", skip_serializing_if = "Option::is_none")]
+    pub jsonld_context: Option<Value>,
+    #[serde(rename = "@type", skip_serializing_if = "Option::is_none")]
+    pub jsonld_type: Option<Value>,
+    #[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
+    pub jsonld_id: Option<String>,
     #[serde(flatten)]
     pub unmapped: BTreeMap<String, Value>,
 }
@@ -86,6 +95,9 @@ impl LogEvent {
                 .get("correlation_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            jsonld_context: object.get("@context").cloned(),
+            jsonld_type: object.get("@type").cloned(),
+            jsonld_id: object.get("@id").and_then(Value::as_str).map(str::to_owned),
             unmapped,
         })
     }

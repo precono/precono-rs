@@ -54,12 +54,23 @@ fn string_to_canonical(text: &str) -> String {
     out
 }
 
+/// Integers beyond the exact IEEE 754 double range (|n| > 2^53) canonicalize
+/// as their nearest double, per RFC 8785 (numbers are IEEE 754 doubles in the
+/// ECMAScript data model).
+const EXACT_DOUBLE_INTEGER_LIMIT: u64 = 1u64 << 53;
+
 fn number_to_canonical(number: &Number) -> String {
     if let Some(value) = number.as_i64() {
-        return value.to_string();
+        if value.unsigned_abs() <= EXACT_DOUBLE_INTEGER_LIMIT {
+            return value.to_string();
+        }
+        return float_to_canonical(value as f64);
     }
     if let Some(value) = number.as_u64() {
-        return value.to_string();
+        if value <= EXACT_DOUBLE_INTEGER_LIMIT {
+            return value.to_string();
+        }
+        return float_to_canonical(value as f64);
     }
     let value = number.as_f64().expect("JSON number is a finite float");
     float_to_canonical(value)

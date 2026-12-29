@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{path_str, suite_profiles, wait_until, TempDir};
+use common::{path_str, suite_profiles, TempDir};
 use precono::{encode_stream, to_otlp, to_sarif};
 use serde_json::{json, Value};
 use std::fs;
@@ -317,6 +317,7 @@ fn usage_errors_and_help() {
 #[cfg(unix)]
 #[test]
 fn listen_on_unix_socket() {
+    use common::wait_until;
     use std::os::unix::net::UnixStream;
 
     // A short directory and socket name keep the Unix socket path under the

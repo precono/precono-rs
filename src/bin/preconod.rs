@@ -23,7 +23,7 @@ use precono::{
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 fn usage() -> String {
     "Usage: preconod [options]
@@ -482,6 +482,7 @@ fn run(args: &[String]) -> i32 {
 
 #[cfg(unix)]
 fn run_listen(aggregator: &mut Aggregator, socket: &str) -> i32 {
+    use std::io::BufRead;
     use std::os::unix::net::UnixListener;
     let listener = match UnixListener::bind(socket) {
         Ok(listener) => listener,

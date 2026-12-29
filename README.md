@@ -1,7 +1,7 @@
 # Precono Rust engine
 
 Rust engine for **Precono** — the shared core data model for harmonized
-diagnostics and logging channels across the Metanorma stack.
+diagnostics and logging channels in multi-library toolchains.
 
 The crate is named `precono` and provides:
 
@@ -35,10 +35,10 @@ use serde_json::json;
 
 fn main() {
     let input = json!({
-        "code": "RELATON_PARSE_ERROR",
+        "code": "ACME_PARSE_ERROR",
         "severity": "error",
         "message": "Unexpected token at line 1",
-        "source": "relaton"
+        "source": "acme"
     });
 
     // Schema validation: errors carry a JSON Pointer and the failed keyword.

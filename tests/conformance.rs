@@ -190,20 +190,20 @@ fn enum_cases() {
                 "severity" => (
                     "diagnostic",
                     serde_json::json!({
-                        "code": "RELATON_PARSE_ERROR",
+                        "code": "ACME_PARSE_ERROR",
                         "severity": rejected,
                         "message": "m",
-                        "source": "relaton"
+                        "source": "acme"
                     }),
                     "/severity",
                 ),
                 "status" => (
                     "diagnostic",
                     serde_json::json!({
-                        "code": "RELATON_PARSE_ERROR",
+                        "code": "ACME_PARSE_ERROR",
                         "severity": "error",
                         "message": "m",
-                        "source": "relaton",
+                        "source": "acme",
                         "status": rejected
                     }),
                     "/status",
@@ -211,9 +211,9 @@ fn enum_cases() {
                 _ => (
                     "channel",
                     serde_json::json!({
-                        "name": "metanorma.compile",
+                        "name": "globex.compile",
                         "level": rejected,
-                        "source": "metanorma"
+                        "source": "globex"
                     }),
                     "/level",
                 ),
@@ -279,23 +279,23 @@ fn registry_aggregates_profiles() {
     let doc = load("vectors/profiles.json");
     let profiles = doc["profiles"].as_object().unwrap();
     let registry = Registry::new(vec![
-        profiles["relaton"].clone(),
-        profiles["metanorma"].clone(),
+        profiles["acme"].clone(),
+        profiles["globex"].clone(),
     ]);
 
-    assert_eq!(registry.sources(), vec!["relaton", "metanorma"]);
-    assert!(registry.codes().contains_key("RELATON_PARSE_ERROR"));
-    assert!(registry.codes().contains_key("METANORMA_COMPILE_ERROR"));
-    assert!(registry.extensions().contains_key("relaton.bibitem_id"));
+    assert_eq!(registry.sources(), vec!["acme", "globex"]);
+    assert!(registry.codes().contains_key("ACME_PARSE_ERROR"));
+    assert!(registry.codes().contains_key("GLOBEX_COMPILE_ERROR"));
+    assert!(registry.extensions().contains_key("acme.record_id"));
     assert_eq!(registry.channels().len(), 2);
 
     let violations = registry.validate(
         "diagnostic",
         &serde_json::json!({
-            "code": "RELATON_PARSE_ERROR",
+            "code": "ACME_PARSE_ERROR",
             "severity": "error",
             "message": "Parse failed.",
-            "source": "relaton"
+            "source": "acme"
         }),
     );
     assert!(violations.is_empty(), "{violations:?}");

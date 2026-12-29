@@ -1,7 +1,7 @@
 //! # Precono
 //!
 //! Precono is the shared core data model for harmonized diagnostics and
-//! logging channels across the Metanorma stack. This crate is the Rust engine:
+//! logging channels in multi-library toolchains. This crate is the Rust engine:
 //!
 //! * typed serde models for [`Diagnostic`], [`Location`], [`Channel`],
 //!   [`LogEvent`] and [`Diagnostics`];

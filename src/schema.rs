@@ -14,6 +14,10 @@ const CHANNEL_SCHEMA: &str = include_str!("../precono-schema/schema/channel.sche
 const LOG_EVENT_SCHEMA: &str = include_str!("../precono-schema/schema/log_event.schema.json");
 const DIAGNOSTICS_SCHEMA: &str = include_str!("../precono-schema/schema/diagnostics.schema.json");
 const PROFILE_SCHEMA: &str = include_str!("../precono-schema/schema/profile.schema.json");
+const PROVENANCE_SCHEMA: &str = include_str!("../precono-schema/schema/provenance.schema.json");
+const STREAM_ENVELOPE_SCHEMA: &str =
+    include_str!("../precono-schema/schema/stream_envelope.schema.json");
+const POLICY_SCHEMA: &str = include_str!("../precono-schema/schema/policy.schema.json");
 const ENUMS_JSON: &str = include_str!("../precono-schema/schema/enums.json");
 
 fn parse_embedded(source: &str) -> serde_json::Value {
@@ -46,6 +50,12 @@ impl SchemaSet {
             parse_embedded(DIAGNOSTICS_SCHEMA),
         );
         documents.insert("profile".to_string(), parse_embedded(PROFILE_SCHEMA));
+        documents.insert("provenance".to_string(), parse_embedded(PROVENANCE_SCHEMA));
+        documents.insert(
+            "stream_envelope".to_string(),
+            parse_embedded(STREAM_ENVELOPE_SCHEMA),
+        );
+        documents.insert("policy".to_string(), parse_embedded(POLICY_SCHEMA));
 
         let mut files = BTreeMap::new();
         files.insert(
@@ -71,6 +81,18 @@ impl SchemaSet {
         files.insert(
             "profile.schema.json".to_string(),
             documents["profile"].clone(),
+        );
+        files.insert(
+            "provenance.schema.json".to_string(),
+            documents["provenance"].clone(),
+        );
+        files.insert(
+            "stream_envelope.schema.json".to_string(),
+            documents["stream_envelope"].clone(),
+        );
+        files.insert(
+            "policy.schema.json".to_string(),
+            documents["policy"].clone(),
         );
 
         Self {
@@ -105,7 +127,14 @@ impl SchemaSet {
     }
 
     /// Validate `input` against the schema for `target`.
+    ///
+    /// A `stream_envelope` is validated against its envelope schema and then
+    /// its `message` is validated against the dispatched message target with
+    /// pointers reported under `/message/<pointer>`.
     pub fn validate_target(&self, target: &str, input: &serde_json::Value) -> Vec<ValidationError> {
+        if target == "stream_envelope" {
+            return self.validate_stream_envelope(input);
+        }
         match self.documents.get(target) {
             Some(document) => {
                 let mut errors = Vec::new();
@@ -113,6 +142,98 @@ impl SchemaSet {
                 errors
             }
             None => vec![ValidationError::new("", "unknown_target")],
+        }
+    }
+
+    fn validate_stream_envelope(&self, input: &serde_json::Value) -> Vec<ValidationError> {
+        let Some(document) = self.documents.get("stream_envelope") else {
+            return vec![ValidationError::new("", "unknown_target")];
+        };
+        let mut errors = Vec::new();
+        self.validate_node(document, input, "", document, &mut errors);
+        let Some(message) = input.get("message") else {
+            return errors;
+        };
+        if !message.is_object() {
+            // The envelope schema already reports the type violation for a
+            // non-object message.
+            if !errors
+                .iter()
+                .any(|error| error.pointer == "/message" && error.keyword == "type")
+            {
+                errors.push(ValidationError::new("/message", "type"));
+            }
+            return errors;
+        }
+        match crate::stream_envelope::detect_message_target(message) {
+            Some(message_target) => {
+                if let Some(message_schema) = self.documents.get(message_target) {
+                    self.validate_node(
+                        message_schema,
+                        message,
+                        "/message",
+                        message_schema,
+                        &mut errors,
+                    );
+                }
+            }
+            None => errors.push(ValidationError::new("/message", "type")),
+        }
+        errors
+    }
+
+    /// Strict registry checks for a diagnostic input: when the diagnostic's
+    /// source has a registered profile declaring a non-empty `codes` map, the
+    /// code must be declared (or an alias) and must not resolve to a
+    /// deprecated entry.
+    pub fn registry_strict_errors(
+        &self,
+        target: &str,
+        input: &serde_json::Value,
+        profiles: &[serde_json::Value],
+    ) -> Vec<ValidationError> {
+        if target != "diagnostic" {
+            return Vec::new();
+        }
+        let Some(input_obj) = input.as_object() else {
+            return Vec::new();
+        };
+        let Some(source) = input_obj.get("source").and_then(serde_json::Value::as_str) else {
+            return Vec::new();
+        };
+        let mut by_source: BTreeMap<&str, &serde_json::Value> = BTreeMap::new();
+        for profile in profiles {
+            if let Some(profile_obj) = profile.as_object() {
+                if let Some(profile_source) = profile_obj
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    by_source.insert(profile_source, profile);
+                }
+            }
+        }
+        let Some(profile) = by_source.get(source).and_then(|value| value.as_object()) else {
+            return Vec::new();
+        };
+        let Some(codes) = profile.get("codes").and_then(serde_json::Value::as_object) else {
+            return Vec::new();
+        };
+        if codes.is_empty() {
+            return Vec::new();
+        }
+        let Some(code) = input_obj.get("code").and_then(serde_json::Value::as_str) else {
+            return Vec::new();
+        };
+        let resolved = resolve_code_entry(codes, code);
+        match resolved {
+            None => vec![ValidationError::new("/code", "unknown_code")],
+            Some(entry) => {
+                if entry.get("deprecated").and_then(serde_json::Value::as_bool) == Some(true) {
+                    vec![ValidationError::new("/code", "deprecated_code")]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -295,6 +416,14 @@ impl SchemaSet {
                     errors.push(ValidationError::new(pointer, "minimum"));
                 }
             }
+            if let Some(maximum) = schema_obj
+                .get("maximum")
+                .and_then(serde_json::Value::as_f64)
+            {
+                if number.as_f64().is_some_and(|value| value > maximum) {
+                    errors.push(ValidationError::new(pointer, "maximum"));
+                }
+            }
         }
     }
 
@@ -362,6 +491,25 @@ impl SchemaSet {
             _ => {}
         }
     }
+}
+
+/// Resolve a code to its profile/dictionary code entry: the code itself when
+/// declared, otherwise an entry whose `aliases` list contains it.
+pub(crate) fn resolve_code_entry<'a>(
+    codes: &'a serde_json::Map<String, serde_json::Value>,
+    code: &str,
+) -> Option<&'a serde_json::Value> {
+    if let Some(entry) = codes.get(code) {
+        return Some(entry);
+    }
+    for entry in codes.values() {
+        if let Some(serde_json::Value::Array(aliases)) = entry.get("aliases") {
+            if aliases.iter().any(|alias| alias.as_str() == Some(code)) {
+                return Some(entry);
+            }
+        }
+    }
+    None
 }
 
 /// Check the extension-keyed fields of a registry-checked object (a

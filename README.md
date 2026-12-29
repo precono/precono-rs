@@ -5,16 +5,26 @@ diagnostics and logging channels in multi-library toolchains.
 
 The crate is named `precono` and provides:
 
-- serde models: `Diagnostic`, `Location`, `Range (positions)`, `RelatedDiagnostic`,
-  `Channel`, `LogEvent`, `Diagnostics`, plus the `Severity`, `Level` and
-  `Status` vocabularies;
+- serde models: `Diagnostic`, `Location`, `Range` / `Position`,
+  `RelatedDiagnostic`, `Channel`, `LogEvent`, `Diagnostics`, `Provenance`,
+  `StreamEnvelope` (with `Message`), `Fix` / `FixEdit`, plus the `Severity`,
+  `Level`, `Status`, `Classification` and `Applicability` vocabularies;
 - schema-driven validation against the JSON Schema contract embedded from the
   `precono-schema/` submodule (the single source of truth shared with the
-  Ruby, Python and TypeScript runtimes);
-- parse / serialize with `schema_version` defaults and unknown-field
+  Ruby, Python and TypeScript runtimes), including `maximum`, the `provenance`,
+  `stream_envelope` and `policy` targets;
+- parse / serialize with `schema_version` defaults (`0.3.0`) and unknown-field
   preservation in `unmapped`;
-- profile fragment lint and profile-registry validation (code namespace
-  ownership, metadata and Location extension declarations).
+- profile fragment lint and profile-registry validation in normal and strict
+  (`unknown_code` / `deprecated_code`) modes, code resolution and profile
+  descriptions;
+- policy parsing and deterministic evaluation;
+- content-addressed diagnostic computations, baselines, attestations and
+  profile digests;
+- export projections (SARIF, LSP, LSP code actions, OTLP);
+- stream envelopes and JSONL helpers;
+- data-classification redaction and sink-restriction helpers;
+- the `precono` CLI and the `preconod` local stream aggregator.
 
 The name comes from Latin *praeco* — herald.
 
@@ -23,14 +33,17 @@ The name comes from Latin *praeco* — herald.
 | Path | Purpose |
 |---|---|
 | `src/` | Engine crate: one module per type, `schema.rs` validation engine. |
+| `src/bin/precono.rs` | CLI: `validate`, `canonicalize`, `collect --merge`. |
+| `src/bin/preconod.rs` | Local stream aggregator: JSONL envelopes to text/jsonl/sarif/otlp sinks. |
 | `precono-schema/` | Submodule: `precono/precono-schema` (JSON Schema, enums, dictionary, profiles). |
 | `testsuite/` | Submodule: `precono/precono-testsuite` (shared conformance vectors). |
 | `tests/conformance.rs` | Runs every vector in `testsuite/vectors/` against the engine. |
+| `tests/cli.rs`, `tests/preconod.rs` | Integration tests for the binaries. |
 
 ## Usage
 
 ```rust
-use precono::{validate, Diagnostic};
+use precono::{validate, Diagnostic, SCHEMA_VERSION};
 use serde_json::json;
 
 fn main() {
@@ -47,30 +60,193 @@ fn main() {
 
     // Validated parse: defaults schema_version, captures unknown fields in unmapped.
     let diagnostic = Diagnostic::from_value(&input).unwrap();
-    assert_eq!(diagnostic.schema_version, "0.2.0");
+    assert_eq!(diagnostic.schema_version, SCHEMA_VERSION);
     println!("{}", diagnostic.to_json());
 }
 ```
 
-Validation helpers: `validate(target, &value)`, `validate_profile(&profile)`,
-`validate_with_registry(target, &value, &profiles)`, and `Registry`.
-Shared vocabulary: `precono::schema().enum_values("severity")`,
-`Severity::ALL`, `Level::ALL`, `Status::ALL`.
+### Validation and models
 
-JSONL streams: `Diagnostics::to_jsonl(items)` / `Diagnostics::from_jsonl(stream)`
-and `LogEvent::to_jsonl(events)` / `LogEvent::from_jsonl(stream)` emit one
-canonical (RFC 8785) JSON object per line, each LF-terminated (each line is
-`canonical_json(&model.to_value())`). `to_jsonl` accepts a `Diagnostics`
-collection by reference, a slice/iterator of models, a single model
-(`[&model]`) or JSON objects; `from_jsonl` ignores blank lines and parses each
-line with `from_json` semantics (`schema_version` default, `unmapped`
-capture), returning an error for an invalid or malformed line.
+`validate(target, &value)` accepts `diagnostic`, `location`, `channel`,
+`log_event`, `diagnostics`, `provenance`, `stream_envelope` and `policy`.
+Validating a `stream_envelope` validates the envelope schema and then the
+wrapped `message` against the message target detected from its fields, with
+message errors reported at `/message/<pointer>`. `validate_profile(&profile)`
+validates a profile fragment (metaschema plus namespace ownership lint).
+
+`SCHEMA_VERSION` is `"0.3.0"`. Models carry the 0.3.0 attributes as
+first-class fields, never in `unmapped`:
+
+- `Diagnostic.classification`, `Diagnostic.fix` (`Fix`: `applicability`,
+  `confidence`, `rationale`, `edits` of `FixEdit`, `links`; unknown fields
+  inside `fix` stay inside `fix`);
+- `Channel.classification`, `LogEvent.classification`;
+- `Diagnostics.provenance` (`Provenance`: `tool`, `schema_version`,
+  `input_digest`, `correlation_id`, `produced_at`; unknown subfields stay
+  inside `provenance`);
+- `StreamEnvelope` (`schema_version`, `seq`, `timestamp`, `correlation_id`,
+  `process`, `message`, JSON-LD keywords, `unmapped`); `message` is parsed
+  into its model type (`Diagnostic`, `Channel`, `LogEvent` or `Diagnostics`)
+  so defaults and unknown fields are applied per model.
+
+Shared vocabulary: `precono::schema().enum_values("classification")`,
+`Severity::ALL`, `Level::ALL`, `Status::ALL`, `Classification::ALL`,
+`Applicability::ALL`.
+
+`Location` is an abstract, platform-neutral locator: `artifact` (RFC 3986 URI
+reference), `range` of `Position`s (`offset` 0-based Unicode scalar values;
+`line`/`column` 1-based), `pointer` and `pointer_scheme`, `symbol`, `context`,
+plus profile extension attributes keyed `<profile>.<attribute>` preserved in
+`Location.unmapped`. JSON-LD keywords `@context`, `@type`, `@id` are
+first-class fields. `precono::canonical_json` implements RFC 8785 (JCS).
+
+### Profiles and registry
+
+`Registry::new(profiles)` aggregates profile fragments: `sources()`, `codes()`,
+`extensions()`, `channels()`, `resolve_code(code)` (canonical entry key for a
+declared code or alias, else `None`), `validate(target, &input)` and
+`validate_strict(target, &input)`.
+
+`validate_with_registry(target, input, profiles)` performs source ownership,
+code namespace and metadata / Location extension declaration checks.
+`validate_with_registry_strict(target, input, profiles)` additionally reports
+`/code` `unknown_code` for codes not declared (or aliased) by a profile that
+declares a non-empty `codes` map, and `/code` `deprecated_code` when the code
+resolves to an entry with `deprecated: true`.
+
+`describe_profile(profile)` returns `{"profile", "profile_version", "source",
+"schema_version", "codes", "channels", "extensions", "code_prefixes"}`.
+`profile_digest(profile)` is the lowercase hex SHA-256 of the canonical JSON
+of the profile with the top-level `signature` removed.
+
+### Policy
+
+```rust
+use precono::{apply_policy, evaluate_policy, parse_policy};
+use serde_json::json;
+
+let policy = parse_policy(&json!({
+    "schema_version": "0.3.0",
+    "filter": "acme=warn",
+    "routing": "*=>otlp://",
+    "suppressions": [{
+        "selector": "ACME_OLD",
+        "owner": "ronald",
+        "expires": "2027-01-01T00:00:00Z"
+    }]
+}))?;
+let decision = evaluate_policy(&policy, &message, "2026-12-29T00:00:00Z");
+let decisions = apply_policy(&policy, &messages, "2026-12-29T00:00:00Z");
+# Ok::<(), precono::ValidationErrors>(())
+```
+
+`parse_filter(expr)` parses `selector=level` comma-separated rules;
+`parse_routing(expr)` parses `selector=>sink` rules (sinks match
+`^[a-z][a-z0-9+.-]*://`); `parse_policy(&value)` validates the policy schema
+and grammar and returns a `Policy`. `evaluate_policy` resolves the most
+specific matching selector over candidate names (`Diagnostic`: `[code, source]`,
+`LogEvent`: `[channel, first channel segment]`, `Channel`: `[name, source]`),
+applies escalation to diagnostics, then checks filter → suppression → sampling
+(sampling is deterministic over the canonical JSON SHA-256), returning a
+`Decision` `{emit, sinks, severity, reason}`. `apply_policy` evaluates each
+message in order and enforces `budget.max` (later emissions get
+`reason: "budget"`).
+
+### Derived computations
+
+- `content_key(&diagnostic, input_digest)` — SHA-256 of the canonical JSON of
+  `{code, input_digest?, location?}`.
+- `filter_by_artifacts(&diagnostics, artifacts)`.
+- `Baseline` — `from_json` / `from_value` / `to_json` / `to_value`, `diff`
+  (`new`, `resolved`, `unchanged`, `counts`), `update`.
+- `escalate_multiplicity(&diagnostics, input_digest)` — escalates every
+  occurrence of a content key by the group's multiplicity, capped at `error`.
+- `attestation(&diagnostics, tool, input_digest)` — in-toto Statement with
+  the payload digest as subject and sorted content keys in the predicate.
+
+### Classification and redaction
+
+`Classification` is ordered `public < internal < private < secret`
+(`rank()`, `max()`, `min()`, `allows()`). `resolve_classification(&labels)`
+returns the most restrictive label (`None` when empty). `redact_value(value,
+classification, max)` replaces a value with `"[redacted]"` when its label
+exceeds `max`; `redact_fields(fields, labels, max)` does the same per field;
+`redact_message(message, max)` redacts the content-bearing fields (`message`,
+`notes`, `description`, `metadata`, `attributes`) of a message whose
+`classification` exceeds `max`. `SinkRestriction { uri, max_classification }`
+and `allowed_sinks(classification, &sinks)` restrict messages to sinks whose
+maximum accepted label accommodates them.
+
+### Projections
+
+`to_sarif(diagnostics)`, `to_lsp(diagnostics, &documents)`,
+`to_lsp_code_actions(diagnostics, &documents)` and `to_otlp(diagnostics)`
+accept a `Diagnostics` model or a `{"diagnostics": [...]}` payload value.
+`documents` is a `projections::Documents` (`BTreeMap<String, String>` from
+artifact URI to text) used to convert offsets into 0-based lines and UTF-16
+code-unit characters with LF newline normalisation.
+
+### Streams
+
+`encode_stream(messages, process, correlation_id, timestamp, start_seq)` emits
+LF-terminated canonical JSONL envelopes (`seq` from `start_seq`, timestamp
+defaulting to the current UTC time). `decode_stream(jsonl)` parses envelopes
+(ignoring blank lines, applying defaults and preserving unknown fields).
+`sink_from_env(env)` resolves `PRECONO_ENDPOINT`, then `PRECONO_SINK`, then
+`jsonl://stdout`; `correlation_id_from_env(env)` resolves
+`PRECONO_CORRELATION_ID`, then the trace-id of a 4-field `TRACEPARENT`.
+
+`Diagnostics::to_jsonl(items)` / `Diagnostics::from_jsonl(stream)` and
+`LogEvent::to_jsonl(events)` / `LogEvent::from_jsonl(stream)` remain available
+for bare message streams.
+
+### CLI (`precono`)
+
+```text
+precono validate [--profile FILE]... [--registry FILE]... [--strict] FILE...
+precono canonicalize FILE
+precono collect --merge [--profile FILE]... [--registry FILE]... [--strict] [--output FILE] FILE...
+```
+
+- `validate` detects the document type (Diagnostics, StreamEnvelope,
+  LogEvent, Diagnostic, Channel), validates it, optionally lints profile files
+  and validates against the profile registry (`--strict` enables strict
+  registry validation). Violations are printed as `path: /pointer [keyword]`.
+- `canonicalize` prints the RFC 8785 canonical JSON of one file.
+- `collect --merge` reads JSON or JSONL inputs (bare messages, Diagnostics
+  payloads or stream envelopes) and writes one `Diagnostics` payload with all
+  Diagnostic messages in input order (to `--output FILE` or stdout).
+
+Exit codes: `0` ok, `1` validation/parse error, `2` usage/IO error.
+`--profile` loads one fragment, an array of fragments, or a registry object
+with a `profiles` map/array; `--registry` accepts the same shapes.
+
+### Aggregator (`preconod`)
+
+`preconod` reads JSONL stream envelopes from stdin, `--input FILE...` or
+`--listen SOCKET` (Unix domain socket), validates diagnostics against
+`--profile FILE...` / `--registry FILE...` profiles, optionally deduplicates,
+and routes messages to sinks.
+
+- `--strict-errors` — exit `1` when registry validation reported violations
+  (violations are always printed to stderr; unknown/deprecated codes are
+  checked in strict mode).
+- `--dedupe` — drop repeated diagnostics (by content key) and log events (by
+  canonical JSON), reporting `preconod: dedupe: <kept> kept, <dropped> dropped`
+  on stderr.
+- `--sink URI` (repeatable) — `text://`, `jsonl://`, `sarif://`, `otlp://`
+  with target `stdout`, `stderr` or a file path; default `text://stdout`.
+  Text lines are `severity CODE: message` for diagnostics and
+  `level channel: message` for log events; JSONL emits canonical JSON
+  messages; SARIF and OTLP accumulate diagnostic projections.
 
 ## Tests
 
 ```sh
 git submodule update --init
 cargo test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## Packaging and distribution
@@ -99,13 +275,18 @@ settings and release through the workflow.
 
 MIT
 
-## Schema 0.2
+## Schema 0.3
 
-- `Location` is an abstract, platform-neutral locator: `artifact` (RFC 3986 URI
-  reference), `range` of `Position`s (`offset` 0-based Unicode scalar values;
-  `line`/`column` 1-based), `pointer` and `pointer_scheme`, `symbol`, `context`,
-  plus profile extension attributes keyed `<profile>.<attribute>` (e.g.
-  `metanorma.element_id`) preserved in `Location.unmapped`.
-- JSON-LD keywords `@context`, `@type`, `@id` are accepted as first-class
-  fields (`jsonld_context`, `jsonld_type`, `jsonld_id`).
-- `precono::canonical_json` implements RFC 8785 (JCS).
+- `SCHEMA_VERSION` and parse defaults are `0.3.0`; `$id`s are
+  `https://precono.org/schema/0.3/<file>`.
+- New shared enums `classification` and `applicability`.
+- `Diagnostic.fix` (applicability, confidence bounded by `maximum`, rationale,
+  edits with Locations, links), `Diagnostic`/`Channel`/`LogEvent`
+  `classification`, `Diagnostics.provenance`.
+- `provenance`, `stream_envelope` and `policy` validation targets.
+- `maximum` keyword support.
+- Profile code lifecycle (`deprecated`, `replacement`, `aliases`), extension
+  and channel `classification`, and detached `signature`; strict registry
+  validation; `profile_digest`, `resolve_code`, `describe_profile`.
+- Policies, projections, derived computations, stream helpers and the
+  `preconod` aggregator (see above).

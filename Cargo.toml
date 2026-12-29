@@ -10,6 +10,19 @@ homepage = "https://precono.org/"
 readme = "README.md"
 keywords = ["diagnostics", "logging", "schema", "telemetry"]
 categories = ["data-structures", "encoding"]
+# Ship the sources, the conformance tests and the schema contract embedded by
+# `include_str!` (precono-schema/schema), but not the submodules' CI files.
+include = [
+  "src/**/*.rs",
+  "tests/**/*.rs",
+  "testsuite/vectors/*.json",
+  "testsuite/manifest.json",
+  "precono-schema/schema/*.json",
+  "Cargo.toml",
+  "Cargo.lock",
+  "README.md",
+  "LICENSE",
+]
 
 [dependencies]
 regex = "1"

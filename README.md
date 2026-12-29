@@ -64,6 +64,28 @@ git submodule update --init
 cargo test
 ```
 
+## Packaging and distribution
+
+```sh
+cargo package --list       # packaged files: src/, tests/, testsuite/, precono-schema/schema/
+cargo publish --dry-run
+```
+
+The crate embeds the JSON Schema contract at compile time (`include_str!`
+from the `precono-schema/schema/` submodule directory), and `Cargo.toml`'s
+`include` list ships `src/`, `tests/` and `testsuite/` in the `.crate` so
+`cargo test` also passes from the packaged crate.
+
+CI runs `cargo package --locked`, runs the tests from the unpacked package,
+and uploads the `.crate` as the `precono-crate` artifact. The Release workflow
+(`.github/workflows/release.yml`) publishes to crates.io with Trusted
+Publishing (`rust-lang/crates-io-auth-action`, OIDC, `id-token: write`).
+Trusted Publishing is configured per existing crate on crates.io, so the first
+release (0.1.0) must be published once with the owner's crates.io API token
+(`CARGO_REGISTRY_TOKEN`); afterwards add `precono/precono-rs`, workflow
+`release.yml`, environment `release` as a trusted publisher in the crate's
+settings and release through the workflow.
+
 ## License
 
 MIT

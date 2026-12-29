@@ -86,7 +86,7 @@ pub use provenance::{InputDigest, Provenance, ProvenanceTool};
 pub use range::Range;
 pub use registry::{describe_profile, Registry};
 pub use related_diagnostic::RelatedDiagnostic;
-pub use schema::SchemaSet;
+pub use schema::{embedded_schema_source, SchemaSet, EMBEDDED_SCHEMA_TARGETS};
 pub use severity::Severity;
 pub use status::Status;
 pub use stream::{correlation_id_from_env, decode_stream, encode_stream, sink_from_env};

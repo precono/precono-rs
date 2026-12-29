@@ -3,27 +3,33 @@
 //!
 //! Reads JSONL stream envelopes from stdin, `--input FILE...` or a Unix
 //! socket (`--listen PATH`), optionally validates diagnostics against
-//! profiles, deduplicates repeated diagnostics/log events, and routes the
-//! messages to one or more sinks:
+//! profiles, deduplicates repeated diagnostics/log events, evaluates a
+//! `--policy` document (filtering, escalation, suppression, sampling,
+//! routing and budget) and routes the messages to one or more sinks:
 //!
 //! `text://`, `jsonl://`, `sarif://`, `otlp://` with target `stdout`,
-//! `stderr` or a file path (default `text://stdout`).
+//! `stderr` or a file path (default `text://stdout`), or an OTLP/HTTP
+//! receiver at `otlp-http://HOST:PORT[/path]`.
 
 #[path = "../cli_support.rs"]
 mod cli_support;
 
 use cli_support::{
-    format_violation, load_profiles, parse_sink, read_file, SinkFormat, SinkSpec, SinkTarget,
-    EXIT_OK, EXIT_USAGE,
+    format_violation, load_profiles, parse_route_sink, parse_sink, read_file, SinkFormat, SinkSpec,
+    SinkTarget, EXIT_OK, EXIT_USAGE,
 };
+use precono::datetime::now_utc_rfc3339;
 use precono::{
-    canonical_json, content_key, to_otlp, to_sarif, validate_with_registry_strict, Diagnostic,
-    Diagnostics, Message, StreamEnvelope, ValidationError,
+    canonical_json, content_key, evaluate_policy, parse_policy, to_otlp, to_sarif,
+    validate_with_registry_strict, Diagnostic, Diagnostics, Message, Policy, Severity,
+    StreamEnvelope, ValidationError,
 };
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 fn usage() -> String {
     "Usage: preconod [options]
@@ -35,11 +41,14 @@ Options:
   --listen SOCKET    Listen on a Unix domain socket (Unix only)
   --profile FILE     Profile fragment JSON file (repeatable)
   --registry FILE    Profile-registry JSON file (repeatable)
+  --policy FILE      Policy JSON file: filter, escalation, suppression,
+                     sampling, routing and budget (invalid files exit 2)
   --strict-errors    Exit 1 when registry validation reports violations
   --dedupe           Drop repeated diagnostics/log events and report counts
   --sink URI         Output sink: text://, jsonl://, sarif:// or otlp:// with
-                     target stdout, stderr or a file path (repeatable;
-                     default text://stdout)
+                     target stdout, stderr or a file path, or
+                     otlp-http://HOST:PORT[/path] (default /v1/logs)
+                     (repeatable; default text://stdout)
   -h, --help         Show this help
 "
     .to_string()
@@ -50,6 +59,7 @@ struct Options {
     listen: Option<String>,
     profile_paths: Vec<String>,
     registry_paths: Vec<String>,
+    policy_path: Option<String>,
     strict_errors: bool,
     dedupe: bool,
     sinks: Vec<SinkSpec>,
@@ -68,6 +78,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, (i32, String)> {
         listen: None,
         profile_paths: Vec::new(),
         registry_paths: Vec::new(),
+        policy_path: None,
         strict_errors: false,
         dedupe: false,
         sinks: Vec::new(),
@@ -88,6 +99,7 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, (i32, String)> {
                     .registry_paths
                     .push(take_value(args, &mut index, "--registry")?)
             }
+            "--policy" => options.policy_path = Some(take_value(args, &mut index, "--policy")?),
             "--sink" => {
                 let uri = take_value(args, &mut index, "--sink")?;
                 let spec = parse_sink(&uri)
@@ -123,6 +135,7 @@ struct SinkState {
     written: usize,
     diagnostics: Vec<Diagnostic>,
     file: Option<File>,
+    failed: bool,
 }
 
 impl SinkState {
@@ -140,6 +153,7 @@ impl SinkState {
             written: 0,
             diagnostics: Vec::new(),
             file,
+            failed: false,
         })
     }
 
@@ -165,6 +179,12 @@ impl SinkState {
                     let _ = file.flush();
                 }
             }
+            SinkTarget::Http { authority, path } => {
+                if let Err(error) = post_otlp_http(authority, path, bytes) {
+                    eprintln!("preconod: {error}");
+                    self.failed = true;
+                }
+            }
         }
     }
 
@@ -180,7 +200,7 @@ impl SinkState {
                 self.text.push_str(&canonical_json(&message.to_value()));
                 self.text.push('\n');
             }
-            SinkFormat::Sarif | SinkFormat::Otlp => {
+            SinkFormat::Sarif | SinkFormat::Otlp | SinkFormat::OtlpHttp => {
                 self.diagnostics.extend(message_diagnostics(message));
             }
         }
@@ -202,7 +222,7 @@ impl SinkState {
                 text.push('\n');
                 self.write_target(text.as_bytes(), true);
             }
-            SinkFormat::Otlp => {
+            SinkFormat::Otlp | SinkFormat::OtlpHttp => {
                 let payload = diagnostics_payload(&self.diagnostics);
                 let value = to_otlp(&payload);
                 let mut text = serde_json::to_string(&value).expect("otlp serializes");
@@ -210,6 +230,44 @@ impl SinkState {
                 self.write_target(text.as_bytes(), true);
             }
         }
+    }
+}
+
+fn post_otlp_http(authority: &str, path: &str, body: &[u8]) -> Result<(), String> {
+    let address = authority
+        .to_socket_addrs()
+        .map_err(|error| format!("cannot resolve {authority}: {error}"))?
+        .next()
+        .ok_or_else(|| format!("cannot resolve {authority}"))?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
+        .map_err(|error| format!("cannot connect to {authority}: {error}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|error| format!("cannot write to {authority}: {error}"))?;
+    stream
+        .write_all(body)
+        .map_err(|error| format!("cannot write to {authority}: {error}"))?;
+    let _ = stream.flush();
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    let status = response
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("invalid HTTP response from {authority}"))?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!(
+            "OTLP/HTTP endpoint {authority}{path} returned HTTP {status}"
+        ))
     }
 }
 
@@ -274,6 +332,11 @@ struct Aggregator {
     strict_errors: bool,
     dedupe: bool,
     sinks: Vec<SinkState>,
+    policy: Option<Policy>,
+    policy_sinks: Vec<(String, SinkState)>,
+    policy_emitted: u64,
+    policy_dropped: u64,
+    policy_reasons: BTreeMap<String, u64>,
     seen: BTreeSet<String>,
     kept: u64,
     dropped: u64,
@@ -351,8 +414,34 @@ impl Aggregator {
             }
         };
         self.validate_message(&envelope.message);
+        let mut message = envelope.message.clone();
+        let mut routed_sinks: Option<Vec<String>> = None;
+        if let Some(policy) = &self.policy {
+            let now = envelope.timestamp.clone().unwrap_or_else(now_utc_rfc3339);
+            let decision = evaluate_policy(policy, &message.to_value(), &now);
+            if let Some(severity) = decision.severity.as_deref() {
+                message = apply_escalated_severity(message, severity);
+            }
+            if !decision.emit {
+                let reason = decision.reason.unwrap_or_else(|| "dropped".to_string());
+                *self.policy_reasons.entry(reason).or_insert(0) += 1;
+                self.policy_dropped += 1;
+                return;
+            }
+            if let Some(max) = policy.budget {
+                if self.policy_emitted >= max {
+                    *self.policy_reasons.entry("budget".to_string()).or_insert(0) += 1;
+                    self.policy_dropped += 1;
+                    return;
+                }
+            }
+            self.policy_emitted += 1;
+            if !decision.sinks.is_empty() {
+                routed_sinks = Some(decision.sinks);
+            }
+        }
         if self.dedupe {
-            if let Some(key) = dedupe_key(&envelope.message) {
+            if let Some(key) = dedupe_key(&message) {
                 if !self.seen.insert(key) {
                     self.dropped += 1;
                     return;
@@ -360,13 +449,24 @@ impl Aggregator {
             }
         }
         self.kept += 1;
-        for sink in &mut self.sinks {
-            sink.emit(&envelope.message);
+        if let Some(uris) = routed_sinks {
+            for (uri, sink) in &mut self.policy_sinks {
+                if uris.iter().any(|wanted| wanted == uri) {
+                    sink.emit(&message);
+                }
+            }
+        } else {
+            for sink in &mut self.sinks {
+                sink.emit(&message);
+            }
         }
     }
 
     fn flush(&mut self) {
         for sink in &mut self.sinks {
+            sink.flush();
+        }
+        for (_, sink) in &mut self.policy_sinks {
             sink.flush();
         }
     }
@@ -380,14 +480,52 @@ impl Aggregator {
         }
     }
 
+    fn report_policy(&self) {
+        if self.policy.is_some() {
+            let details: Vec<String> = self
+                .policy_reasons
+                .iter()
+                .map(|(reason, count)| format!("{reason}={count}"))
+                .collect();
+            let suffix = if details.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", details.join(", "))
+            };
+            eprintln!(
+                "preconod: policy: {} emitted, {} dropped{}",
+                self.policy_emitted, self.policy_dropped, suffix
+            );
+        }
+    }
+
     fn exit_code(&self) -> i32 {
         if self.input_errors > 0 {
+            return 1;
+        }
+        if self.sinks.iter().any(|sink| sink.failed)
+            || self.policy_sinks.iter().any(|(_, sink)| sink.failed)
+        {
             return 1;
         }
         if self.strict_errors && self.registry_violations {
             return 1;
         }
         EXIT_OK
+    }
+}
+
+fn apply_escalated_severity(message: Message, severity: &str) -> Message {
+    let Ok(severity) = serde_json::from_value::<Severity>(Value::String(severity.to_string()))
+    else {
+        return message;
+    };
+    match message {
+        Message::Diagnostic(mut diagnostic) => {
+            diagnostic.severity = severity;
+            Message::Diagnostic(diagnostic)
+        }
+        other => other,
     }
 }
 
@@ -436,11 +574,78 @@ fn run(args: &[String]) -> i32 {
         }
     }
 
+    let policy = match &options.policy_path {
+        Some(path) => {
+            let text = match read_file(path) {
+                Ok(text) => text,
+                Err(message) => {
+                    eprintln!("preconod: {message}");
+                    return EXIT_USAGE;
+                }
+            };
+            let value: Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("preconod: {path}: invalid JSON: {error}");
+                    return EXIT_USAGE;
+                }
+            };
+            match parse_policy(&value) {
+                Ok(policy) => Some(policy),
+                Err(errors) => {
+                    for violation in errors.violations() {
+                        eprintln!(
+                            "preconod: {path}: {} [{}]",
+                            if violation.pointer.is_empty() {
+                                "/"
+                            } else {
+                                violation.pointer.as_str()
+                            },
+                            violation.keyword
+                        );
+                    }
+                    return EXIT_USAGE;
+                }
+            }
+        }
+        None => None,
+    };
+
+    let mut policy_sinks: Vec<(String, SinkState)> = Vec::new();
+    if let Some(policy) = &policy {
+        if let Some(routing) = &policy.routing {
+            for rule in &routing.rules {
+                if policy_sinks.iter().any(|(uri, _)| uri == &rule.sink) {
+                    continue;
+                }
+                let spec = match parse_route_sink(&rule.sink) {
+                    Ok(spec) => spec,
+                    Err(message) => {
+                        eprintln!("preconod: {message}");
+                        return EXIT_USAGE;
+                    }
+                };
+                match SinkState::open(spec) {
+                    Ok(state) => policy_sinks.push((rule.sink.clone(), state)),
+                    Err(message) => {
+                        eprintln!("preconod: {message}");
+                        return EXIT_USAGE;
+                    }
+                }
+            }
+        }
+    }
+
     let mut aggregator = Aggregator {
         profiles: loaded.profiles,
         strict_errors: options.strict_errors,
         dedupe: options.dedupe,
         sinks,
+        policy,
+        policy_sinks,
+        policy_emitted: 0,
+        policy_dropped: 0,
+        policy_reasons: BTreeMap::new(),
         seen: BTreeSet::new(),
         kept: 0,
         dropped: 0,
@@ -477,6 +682,7 @@ fn run(args: &[String]) -> i32 {
     }
     aggregator.flush();
     aggregator.report_dedupe();
+    aggregator.report_policy();
     aggregator.exit_code()
 }
 
@@ -510,6 +716,7 @@ fn run_listen(aggregator: &mut Aggregator, socket: &str) -> i32 {
                 }
                 aggregator.flush();
                 aggregator.report_dedupe();
+                aggregator.report_policy();
             }
             Err(error) => {
                 eprintln!("preconod: accept failed on {socket}: {error}");

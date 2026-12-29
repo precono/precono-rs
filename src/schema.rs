@@ -18,7 +18,49 @@ const PROVENANCE_SCHEMA: &str = include_str!("../precono-schema/schema/provenanc
 const STREAM_ENVELOPE_SCHEMA: &str =
     include_str!("../precono-schema/schema/stream_envelope.schema.json");
 const POLICY_SCHEMA: &str = include_str!("../precono-schema/schema/policy.schema.json");
+const DICTIONARY_SCHEMA: &str = include_str!("../precono-schema/schema/dictionary.schema.json");
 const ENUMS_JSON: &str = include_str!("../precono-schema/schema/enums.json");
+const DICTIONARY_DATA: &str = include_str!("../precono-schema/schema/dictionary.json");
+const MANIFEST_JSON: &str = include_str!("../precono-schema/manifest.json");
+
+/// Names of the embedded schema, vocabulary and manifest documents, in
+/// listing order.
+pub const EMBEDDED_SCHEMA_TARGETS: [&str; 13] = [
+    "diagnostic",
+    "location",
+    "channel",
+    "log_event",
+    "diagnostics",
+    "profile",
+    "dictionary",
+    "provenance",
+    "stream_envelope",
+    "policy",
+    "enums",
+    "dictionary_data",
+    "manifest",
+];
+
+/// Return the embedded JSON source of an embedded schema, vocabulary or
+/// manifest target.
+pub fn embedded_schema_source(name: &str) -> Option<&'static str> {
+    match name {
+        "diagnostic" => Some(DIAGNOSTIC_SCHEMA),
+        "location" => Some(LOCATION_SCHEMA),
+        "channel" => Some(CHANNEL_SCHEMA),
+        "log_event" => Some(LOG_EVENT_SCHEMA),
+        "diagnostics" => Some(DIAGNOSTICS_SCHEMA),
+        "profile" => Some(PROFILE_SCHEMA),
+        "dictionary" => Some(DICTIONARY_SCHEMA),
+        "provenance" => Some(PROVENANCE_SCHEMA),
+        "stream_envelope" => Some(STREAM_ENVELOPE_SCHEMA),
+        "policy" => Some(POLICY_SCHEMA),
+        "enums" => Some(ENUMS_JSON),
+        "dictionary_data" | "dictionary-data" => Some(DICTIONARY_DATA),
+        "manifest" => Some(MANIFEST_JSON),
+        _ => None,
+    }
+}
 
 fn parse_embedded(source: &str) -> serde_json::Value {
     serde_json::from_str(source).expect("embedded Precono schema is valid JSON")

@@ -18,10 +18,12 @@ include = [
   "testsuite/vectors/*.json",
   "testsuite/manifest.json",
   "precono-schema/schema/*.json",
+  "precono-schema/manifest.json",
   "Cargo.toml",
   "Cargo.lock",
   "README.md",
   "LICENSE",
+  "SECURITY.md",
 ]
 
 [dependencies]

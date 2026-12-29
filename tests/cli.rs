@@ -586,3 +586,122 @@ fn cli_stdin_write_smoke() {
     let output = child.wait_with_output().expect("wait");
     assert!(output.status.success());
 }
+
+#[test]
+fn schema_lists_and_prints_embedded_documents() {
+    let output = run_strs(&["schema"]);
+    assert_eq!(code(&output), 0);
+    let listed = stdout(&output);
+    let names: Vec<&str> = listed.lines().collect();
+    for expected in [
+        "diagnostic",
+        "location",
+        "channel",
+        "log_event",
+        "diagnostics",
+        "profile",
+        "dictionary",
+        "provenance",
+        "stream_envelope",
+        "policy",
+        "enums",
+        "dictionary_data",
+        "manifest",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing schema target {expected} in {names:?}"
+        );
+    }
+
+    let output = run_strs(&["schema", "diagnostic"]);
+    assert_eq!(code(&output), 0);
+    let document: Value = serde_json::from_str(&stdout(&output)).expect("schema JSON");
+    assert!(document["$id"]
+        .as_str()
+        .expect("$id")
+        .ends_with("/schema/0.3/diagnostic.schema.json"));
+
+    let output = run_strs(&["schema", "manifest"]);
+    assert_eq!(code(&output), 0);
+    let manifest: Value = serde_json::from_str(&stdout(&output)).expect("manifest JSON");
+    assert_eq!(manifest["schema_version"], "0.3.0");
+
+    let output = run_strs(&["schema", "nope"]);
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("unknown schema target"));
+}
+
+#[test]
+fn version_command_prints_version() {
+    let output = run_strs(&["version"]);
+    assert_eq!(code(&output), 0);
+    assert_eq!(stdout(&output).trim(), env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn validate_dispatches_provenance_policy_and_partial_messages() {
+    let dir = TempDir::new("cli-dispatch");
+    let provenance = dir.write(
+        "provenance.json",
+        &json!({"tool": {"name": "acme"}, "schema_version": "0.3.0"}).to_string(),
+    );
+    let provenance_path = path_str(&provenance);
+    let output = run_strs(&["validate", &provenance_path]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stdout(&output).contains("/input_digest [required]"),
+        "{}",
+        stdout(&output)
+    );
+
+    let policy = dir.write(
+        "policy.json",
+        &json!({"schema_version": "0.3.0", "sampling": {"rate": 2}}).to_string(),
+    );
+    let policy_path = path_str(&policy);
+    let output = run_strs(&["validate", &policy_path]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stdout(&output).contains("/sampling/rate [maximum]"),
+        "{}",
+        stdout(&output)
+    );
+
+    let partial = dir.write(
+        "partial.json",
+        &json!({"severity": "error", "message": "m", "source": "acme"}).to_string(),
+    );
+    let partial_path = path_str(&partial);
+    let output = run_strs(&["validate", &partial_path]);
+    assert_eq!(code(&output), 1);
+    assert!(
+        stdout(&output).contains("/code [required]"),
+        "{}",
+        stdout(&output)
+    );
+
+    let envelope = dir.write(
+        "envelope.json",
+        &json!({
+            "timestamp": "2026-12-29T02:00:00Z",
+            "correlation_id": "c1",
+            "message": {
+                "code": "ACME_PARSE_ERROR",
+                "severity": "error",
+                "message": "m",
+                "source": "acme"
+            }
+        })
+        .to_string(),
+    );
+    let envelope_path = path_str(&envelope);
+    let output = run_strs(&["validate", &envelope_path]);
+    assert_eq!(
+        code(&output),
+        0,
+        "stdout: {} stderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+}

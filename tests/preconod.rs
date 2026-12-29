@@ -383,3 +383,162 @@ fn listen_on_unix_socket() {
         "text://stderr did not receive the message"
     );
 }
+
+#[test]
+fn policy_filters_escalates_and_budgets_messages() {
+    let dir = TempDir::new("preconod-policy");
+    let policy = dir.write(
+        "policy.json",
+        &json!({
+            "schema_version": "0.3.0",
+            "filter": "acme=warn",
+            "escalations": [{"selector": "ACME_WARN", "severity": "error"}],
+            "budget": {"max": 1}
+        })
+        .to_string(),
+    );
+    let input = encode(&[
+        diagnostic("ACME_INFO", "info", "filtered out", "acme"),
+        diagnostic("ACME_WARN", "warning", "first kept", "acme"),
+        diagnostic("ACME_ERROR", "error", "budget dropped", "acme"),
+    ]);
+    let output = run_strs(&["--policy", &path_str(&policy)], &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "error ACME_WARN: first kept\n");
+    let err = stderr(&output);
+    assert!(
+        err.contains("preconod: policy: 1 emitted, 2 dropped"),
+        "{err}"
+    );
+    assert!(err.contains("filter=1"), "{err}");
+    assert!(err.contains("budget=1"), "{err}");
+}
+
+#[test]
+fn policy_routes_to_named_sinks() {
+    let dir = TempDir::new("preconod-policy-routes");
+    let policy = dir.write(
+        "policy.json",
+        &json!({
+            "schema_version": "0.3.0",
+            "routing": "ACME_TEXT=>text://stdout,ACME_JSON=>jsonl://stdout"
+        })
+        .to_string(),
+    );
+    let input = encode(&[
+        diagnostic("ACME_TEXT", "error", "text route", "acme"),
+        diagnostic("ACME_JSON", "error", "json route", "acme"),
+    ]);
+    let output = run_strs(&["--policy", &path_str(&policy)], &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("error ACME_TEXT: text route\n"), "{out}");
+    let json_line = out
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("missing jsonl line in {out}"));
+    let parsed: Value = serde_json::from_str(json_line).expect("jsonl message");
+    assert_eq!(parsed["code"], "ACME_JSON");
+}
+
+#[test]
+fn invalid_policy_file_exits_usage() {
+    let dir = TempDir::new("preconod-policy-bad");
+    let policy = dir.write(
+        "policy.json",
+        &json!({"schema_version": "0.3.0", "sampling": {"rate": 2}}).to_string(),
+    );
+    let output = run_strs(&["--policy", &path_str(&policy)], "");
+    assert_eq!(code(&output), 2);
+    assert!(
+        stderr(&output).contains("/sampling/rate [maximum]"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+fn serve_one_otlp(status: &'static str) -> (String, std::thread::JoinHandle<String>) {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut content_length: usize = 0;
+        let mut header_end: Option<usize> = None;
+        loop {
+            let n = stream.read(&mut buf).expect("read");
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&data[..pos]);
+                    for line in headers.lines() {
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if data.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        stream
+            .write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .expect("respond");
+        String::from_utf8_lossy(&data).into_owned()
+    });
+    (format!("otlp-http://{addr}/v1/logs"), handle)
+}
+
+#[test]
+fn otlp_http_sink_posts_otlp_json() {
+    let (uri, handle) = serve_one_otlp("200 OK");
+    let input = encode(&[diagnostic(
+        "ACME_PARSE_ERROR",
+        "error",
+        "Unexpected token",
+        "acme",
+    )]);
+    let output = run_strs(&["--sink", &uri], &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let request = handle.join().expect("server thread");
+    assert!(
+        request.starts_with("POST /v1/logs HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "{request}"
+    );
+    let body = request.split("\r\n\r\n").nth(1).expect("body");
+    let parsed: Value = serde_json::from_str(body.trim()).expect("OTLP JSON body");
+    let record = &parsed["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0];
+    assert_eq!(record["body"]["stringValue"], "Unexpected token");
+}
+
+#[test]
+fn otlp_http_sink_reports_http_errors() {
+    let (uri, handle) = serve_one_otlp("500 Internal Server Error");
+    let input = encode(&[diagnostic("ACME_PARSE_ERROR", "error", "m", "acme")]);
+    let output = run_strs(&["--sink", &uri], &input);
+    let _ = handle.join();
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("HTTP 500"), "{}", stderr(&output));
+}

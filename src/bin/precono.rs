@@ -37,6 +37,8 @@ Commands:
   validate      Validate Precono JSON documents against the schema
   canonicalize  Print RFC 8785 (JCS) canonical JSON of a JSON document
   collect       Collect Diagnostic messages into one Diagnostics payload
+  schema        List or print embedded schema, vocabulary and manifest JSON
+  version       Show the precono version
 
 Options:
   -h, --help     Show this help
@@ -53,13 +55,14 @@ fn run(args: &[String]) -> i32 {
             print!("{}", usage());
             EXIT_OK
         }
-        Some("-v") | Some("--version") => {
+        Some("-v") | Some("--version") | Some("version") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             EXIT_OK
         }
         Some("validate") => run_validate(&args[1..]),
         Some("canonicalize") => run_canonicalize(&args[1..]),
         Some("collect") => run_collect(&args[1..]),
+        Some("schema") => run_schema(&args[1..]),
         Some(other) => {
             eprintln!("precono: unknown command: {other}");
             eprint!("{}", usage());
@@ -68,23 +71,91 @@ fn run(args: &[String]) -> i32 {
     }
 }
 
+fn schema_usage() -> String {
+    format!(
+        "Usage: precono schema [NAME]
+
+List the embedded schema, vocabulary and manifest target names, or print the
+embedded JSON document for NAME to stdout.
+
+Targets: {}
+",
+        precono::EMBEDDED_SCHEMA_TARGETS.join(", ")
+    )
+}
+
+fn run_schema(args: &[String]) -> i32 {
+    match args {
+        [] => {
+            for name in precono::EMBEDDED_SCHEMA_TARGETS {
+                println!("{name}");
+            }
+            EXIT_OK
+        }
+        [arg] if arg.as_str() == "-h" || arg.as_str() == "--help" => {
+            print!("{}", schema_usage());
+            EXIT_OK
+        }
+        [name] => match precono::embedded_schema_source(name) {
+            Some(source) => {
+                print!("{source}");
+                if !source.ends_with('\n') {
+                    println!();
+                }
+                EXIT_OK
+            }
+            None => {
+                eprintln!("precono schema: unknown schema target: {name}");
+                eprint!("{}", schema_usage());
+                EXIT_USAGE
+            }
+        },
+        _ => {
+            eprint!("{}", schema_usage());
+            EXIT_USAGE
+        }
+    }
+}
+
+const ENVELOPE_EXCLUDED_KEYS: [&str; 6] =
+    ["diagnostics", "code", "severity", "name", "level", "source"];
+const POLICY_KEYS: [&str; 6] = [
+    "filter",
+    "routing",
+    "escalations",
+    "suppressions",
+    "sampling",
+    "budget",
+];
+
 fn detect_target(document: &Value) -> Option<&'static str> {
     let object = document.as_object()?;
+    if object.get("message").is_some_and(Value::is_object)
+        && !ENVELOPE_EXCLUDED_KEYS
+            .iter()
+            .any(|key| object.contains_key(*key))
+    {
+        return Some("stream_envelope");
+    }
     if object.contains_key("diagnostics") {
         return Some("diagnostics");
     }
-    if object.get("message").is_some_and(Value::is_object) {
-        return Some("stream_envelope");
-    }
-    if object.contains_key("channel") && object.contains_key("timestamp") {
-        return Some("log_event");
-    }
-    if object.contains_key("severity") && object.contains_key("code") {
+    if object.contains_key("severity") || object.contains_key("code") {
         return Some("diagnostic");
     }
-    if object.contains_key("name") && object.contains_key("level") && object.contains_key("source")
+    if object.contains_key("channel") || object.contains_key("timestamp") {
+        return Some("log_event");
+    }
+    if object.contains_key("name")
+        || (object.contains_key("level") && object.contains_key("source"))
     {
         return Some("channel");
+    }
+    if object.contains_key("tool") || object.contains_key("input_digest") {
+        return Some("provenance");
+    }
+    if POLICY_KEYS.iter().any(|key| object.contains_key(*key)) {
+        return Some("policy");
     }
     None
 }
@@ -183,13 +254,15 @@ fn validate_usage() -> String {
     "Usage: precono validate [--profile FILE]... [--registry FILE]... [--strict] FILE...
 
 Validate Precono JSON documents against the schema. The document type is
-detected from its fields:
+detected from its fields, in order:
 
-  diagnostics            -> Diagnostics
   message (object)       -> StreamEnvelope
-  channel + timestamp    -> LogEvent
-  severity + code        -> Diagnostic
-  name + level + source  -> Channel
+  diagnostics            -> Diagnostics
+  severity / code        -> Diagnostic
+  channel / timestamp    -> LogEvent
+  name / (level+source)  -> Channel
+  tool / input_digest    -> Provenance
+  policy keys            -> Policy
 
 Options:
   --profile FILE   Profile fragment JSON file (repeatable)

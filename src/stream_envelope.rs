@@ -36,23 +36,24 @@ pub enum Message {
 
 /// Detect the Precono message target of an object by the fields it carries.
 ///
-/// Dispatch order: `diagnostics` (`diagnostics`), `log_event` (`channel`),
-/// `channel` (`name` + `level` + `source`), `diagnostic` (`severity` or
-/// `code`). Returns `None` when the value matches no target.
+/// Dispatch order: `diagnostics` (`diagnostics`), `diagnostic` (`severity` or
+/// `code`), `log_event` (`channel` or `timestamp`), `channel` (`name` or
+/// `level` + `source`). Returns `None` when the value matches no target.
 pub fn detect_message_target(value: &Value) -> Option<&'static str> {
     let object = value.as_object()?;
     if object.contains_key("diagnostics") {
         return Some("diagnostics");
     }
-    if object.contains_key("channel") {
-        return Some("log_event");
-    }
-    if object.contains_key("name") && object.contains_key("level") && object.contains_key("source")
-    {
-        return Some("channel");
-    }
     if object.contains_key("severity") || object.contains_key("code") {
         return Some("diagnostic");
+    }
+    if object.contains_key("channel") || object.contains_key("timestamp") {
+        return Some("log_event");
+    }
+    if object.contains_key("name")
+        || (object.contains_key("level") && object.contains_key("source"))
+    {
+        return Some("channel");
     }
     None
 }

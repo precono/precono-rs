@@ -111,6 +111,7 @@ pub enum SinkFormat {
     Jsonl,
     Sarif,
     Otlp,
+    OtlpHttp,
 }
 
 /// Where a sink writes.
@@ -119,6 +120,11 @@ pub enum SinkTarget {
     Stdout,
     Stderr,
     File(String),
+    /// An `otlp-http://HOST:PORT[/path]` endpoint.
+    Http {
+        authority: String,
+        path: String,
+    },
 }
 
 /// A parsed `format://target` sink URI.
@@ -129,12 +135,63 @@ pub struct SinkSpec {
     pub uri: String,
 }
 
+fn parse_http_sink(uri: &str, rest: &str) -> Result<SinkSpec, String> {
+    if rest.is_empty() {
+        return Err(format!("sink URI has no target: {uri}"));
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) if !path.is_empty() => (authority, format!("/{path}")),
+        Some((authority, _)) => (authority, "/v1/logs".to_string()),
+        None => (rest, "/v1/logs".to_string()),
+    };
+    validate_http_authority(authority, uri)?;
+    Ok(SinkSpec {
+        format: SinkFormat::OtlpHttp,
+        target: SinkTarget::Http {
+            authority: authority.to_string(),
+            path,
+        },
+        uri: uri.to_string(),
+    })
+}
+
+fn validate_http_authority(authority: &str, uri: &str) -> Result<(), String> {
+    if authority.is_empty() {
+        return Err(format!("otlp-http sink URI has no host: {uri}"));
+    }
+    let port_text = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, port)) = rest.split_once("]:") else {
+            return Err(format!("invalid otlp-http sink URI: {uri}"));
+        };
+        if host.is_empty() {
+            return Err(format!("invalid otlp-http sink URI: {uri}"));
+        }
+        port
+    } else {
+        let Some((host, port)) = authority.rsplit_once(':') else {
+            return Err(format!("otlp-http sink URI requires HOST:PORT: {uri}"));
+        };
+        if host.is_empty() {
+            return Err(format!("invalid otlp-http sink URI: {uri}"));
+        }
+        port
+    };
+    if !matches!(port_text.parse::<u16>(), Ok(1..=u16::MAX)) {
+        return Err(format!("invalid otlp-http sink port in {uri}"));
+    }
+    Ok(())
+}
+
 /// Parse a sink URI: `text://`, `jsonl://`, `sarif://` or `otlp://` with a
-/// target of `stdout`, `stderr` or a file path.
+/// target of `stdout`, `stderr` or a file path, or
+/// `otlp-http://HOST:PORT[/path]` (default path `/v1/logs`).
 pub fn parse_sink(uri: &str) -> Result<SinkSpec, String> {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Err(format!("invalid sink URI: {uri}"));
     };
+    if scheme == "otlp-http" {
+        return parse_http_sink(uri, rest);
+    }
     let format = match scheme {
         "text" => SinkFormat::Text,
         "jsonl" => SinkFormat::Jsonl,
@@ -155,6 +212,30 @@ pub fn parse_sink(uri: &str) -> Result<SinkSpec, String> {
     })
 }
 
+/// Parse a policy routing sink URI: a full sink URI (`sarif:///tmp/out.json`)
+/// or a bare `scheme://` selecting the default `stdout` target for `text`,
+/// `jsonl`, `sarif` or `otlp`.
+pub fn parse_route_sink(uri: &str) -> Result<SinkSpec, String> {
+    if let Some(scheme) = uri.strip_suffix("://") {
+        if scheme == "otlp-http" {
+            return Err(format!("otlp-http sink URI requires HOST:PORT: {uri}"));
+        }
+        let format = match scheme {
+            "text" => SinkFormat::Text,
+            "jsonl" => SinkFormat::Jsonl,
+            "sarif" => SinkFormat::Sarif,
+            "otlp" => SinkFormat::Otlp,
+            other => return Err(format!("unknown sink scheme: {other}")),
+        };
+        return Ok(SinkSpec {
+            format,
+            target: SinkTarget::Stdout,
+            uri: format!("{scheme}://stdout"),
+        });
+    }
+    parse_sink(uri)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +251,62 @@ mod tests {
         assert!(parse_sink("nope://stdout").is_err());
         assert!(parse_sink("text://").is_err());
         assert!(parse_sink("text:stdout").is_err());
+    }
+
+    #[test]
+    fn parses_otlp_http_sink_uris() {
+        let sink = parse_sink("otlp-http://127.0.0.1:4318").unwrap();
+        assert_eq!(sink.format, SinkFormat::OtlpHttp);
+        assert_eq!(
+            sink.target,
+            SinkTarget::Http {
+                authority: "127.0.0.1:4318".to_string(),
+                path: "/v1/logs".to_string()
+            }
+        );
+
+        let sink = parse_sink("otlp-http://localhost:4318/custom/logs").unwrap();
+        assert_eq!(
+            sink.target,
+            SinkTarget::Http {
+                authority: "localhost:4318".to_string(),
+                path: "/custom/logs".to_string()
+            }
+        );
+
+        let sink = parse_sink("otlp-http://[::1]:4318").unwrap();
+        assert_eq!(
+            sink.target,
+            SinkTarget::Http {
+                authority: "[::1]:4318".to_string(),
+                path: "/v1/logs".to_string()
+            }
+        );
+
+        assert!(parse_sink("otlp-http://").is_err());
+        assert!(parse_sink("otlp-http://127.0.0.1").is_err());
+        assert!(parse_sink("otlp-http://:4318").is_err());
+        assert!(parse_sink("otlp-http://127.0.0.1:0").is_err());
+        assert!(parse_sink("otlp-http://127.0.0.1:notaport").is_err());
+    }
+
+    #[test]
+    fn parses_policy_route_sink_uris() {
+        let sink = parse_route_sink("sarif://").unwrap();
+        assert_eq!(sink.format, SinkFormat::Sarif);
+        assert_eq!(sink.target, SinkTarget::Stdout);
+        assert_eq!(sink.uri, "sarif://stdout");
+
+        let sink = parse_route_sink("jsonl:///tmp/out.jsonl").unwrap();
+        assert_eq!(sink.format, SinkFormat::Jsonl);
+        assert_eq!(sink.target, SinkTarget::File("/tmp/out.jsonl".to_string()));
+
+        let sink = parse_route_sink("otlp-http://127.0.0.1:4318").unwrap();
+        assert_eq!(sink.format, SinkFormat::OtlpHttp);
+
+        assert!(parse_route_sink("otlp-http://").is_err());
+        assert!(parse_route_sink("bogus://").is_err());
+        assert!(parse_route_sink("bogus://stdout").is_err());
     }
 
     #[test]

@@ -33,8 +33,8 @@ The name comes from Latin *praeco* — herald.
 | Path | Purpose |
 |---|---|
 | `src/` | Engine crate: one module per type, `schema.rs` validation engine. |
-| `src/bin/precono.rs` | CLI: `validate`, `canonicalize`, `collect --merge`. |
-| `src/bin/preconod.rs` | Local stream aggregator: JSONL envelopes to text/jsonl/sarif/otlp sinks. |
+| `src/bin/precono.rs` | CLI: `validate`, `canonicalize`, `collect --merge`, `schema`, `version`. |
+| `src/bin/preconod.rs` | Local stream aggregator: JSONL envelopes to text/jsonl/sarif/otlp/otlp-http sinks, with policy evaluation. |
 | `precono-schema/` | Submodule: `precono/precono-schema` (JSON Schema, enums, dictionary, profiles). |
 | `testsuite/` | Submodule: `precono/precono-testsuite` (shared conformance vectors). |
 | `tests/conformance.rs` | Runs every vector in `testsuite/vectors/` against the engine. |
@@ -206,16 +206,27 @@ for bare message streams.
 precono validate [--profile FILE]... [--registry FILE]... [--strict] FILE...
 precono canonicalize FILE
 precono collect --merge [--profile FILE]... [--registry FILE]... [--strict] [--output FILE] FILE...
+precono schema [NAME]
+precono version
 ```
 
-- `validate` detects the document type (Diagnostics, StreamEnvelope,
-  LogEvent, Diagnostic, Channel), validates it, optionally lints profile files
-  and validates against the profile registry (`--strict` enables strict
-  registry validation). Violations are printed as `path: /pointer [keyword]`.
+- `validate` detects the document type by the canonical dispatch rule, in
+  order: a `message` object (without message-target discriminator keys) is a
+  StreamEnvelope; `diagnostics` is Diagnostics; `severity`/`code` is a
+  Diagnostic; `channel`/`timestamp` is a LogEvent; `name` or `level`+`source` is
+  a Channel; `tool`/`input_digest` is Provenance; any policy key is a Policy.
+  It validates the document, optionally lints profile files and validates
+  against the profile registry (`--strict` enables strict registry
+  validation). Violations are printed as `path: /pointer [keyword]`.
 - `canonicalize` prints the RFC 8785 canonical JSON of one file.
 - `collect --merge` reads JSON or JSONL inputs (bare messages, Diagnostics
   payloads or stream envelopes) and writes one `Diagnostics` payload with all
   Diagnostic messages in input order (to `--output FILE` or stdout).
+- `schema` lists the embedded schema targets (diagnostic, location, channel,
+  log_event, diagnostics, profile, dictionary, provenance, stream_envelope,
+  policy, enums, dictionary_data, manifest); `schema NAME` prints one embedded
+  JSON document (exit `2` on an unknown name).
+- `version` (and `--version`) prints the crate version.
 
 Exit codes: `0` ok, `1` validation/parse error, `2` usage/IO error.
 `--profile` loads one fragment, an array of fragments, or a registry object
@@ -234,11 +245,23 @@ and routes messages to sinks.
 - `--dedupe` — drop repeated diagnostics (by content key) and log events (by
   canonical JSON), reporting `preconod: dedupe: <kept> kept, <dropped> dropped`
   on stderr.
+- `--policy FILE` — validate the policy document (schema + grammar; an
+  invalid policy exits `2`) and evaluate every message with the 0.3.0 policy
+  engine: filter levels, severity escalation (applied to emitted diagnostics),
+  expiring suppressions, deterministic sampling, routing to the sinks named in
+  the policy `routing` rules, and a run-wide `budget.max`. Dropped messages are
+  counted in the stderr summary
+  `preconod: policy: <emitted> emitted, <dropped> dropped (...)`.
 - `--sink URI` (repeatable) — `text://`, `jsonl://`, `sarif://`, `otlp://`
-  with target `stdout`, `stderr` or a file path; default `text://stdout`.
-  Text lines are `severity CODE: message` for diagnostics and
-  `level channel: message` for log events; JSONL emits canonical JSON
-  messages; SARIF and OTLP accumulate diagnostic projections.
+  with target `stdout`, `stderr` or a file path, or
+  `otlp-http://HOST:PORT[/path]` (default path `/v1/logs`), which POSTs OTLP
+  JSON logs over HTTP/1.1 (`Content-Type: application/json`, plain HTTP; no
+  TLS). Default `text://stdout`. When a policy routing rule matches, its sinks
+  are used; otherwise the explicit `--sink` flags apply. Text lines are
+  `severity CODE: message` for diagnostics and `level channel: message` for log
+  events; JSONL emits canonical JSON messages; SARIF and OTLP accumulate
+  diagnostic projections. Non-2xx HTTP responses are reported on stderr and
+  cause exit `1`.
 
 ## Tests
 

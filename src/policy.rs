@@ -209,9 +209,7 @@ pub fn parse_routing(expr: &str) -> Result<Routing, ValidationErrors> {
         if rule.is_empty() {
             return Err(syntax_error("", "empty routing rule"));
         }
-        let Some((selector_text, sink_text)) =
-            rule.split_once("=>").or_else(|| rule.split_once('='))
-        else {
+        let Some((selector_text, sink_text)) = rule.split_once("=>") else {
             return Err(syntax_error(
                 "",
                 format!("routing rule must be selector=>sink: {rule:?}"),
@@ -619,6 +617,7 @@ mod tests {
         assert_eq!(routing.rules.len(), 2);
         assert_eq!(routing.rules[0].sink, "sarif://");
         assert!(parse_routing("acme->sink://").is_err());
+        assert!(parse_routing("acme=otlp://").is_err());
         assert!(parse_routing("acme=>SARIF://").is_err());
         assert!(parse_routing("acme=>sarif").is_err());
     }

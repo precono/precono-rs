@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "precono-mcp",
   "display_name": "Precono",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Schema-grounded diagnostics and logging tools for AI agents.",
   "long_description": "Precono is a schema-grounded diagnostics and logging-channel contract. This bundle runs the `precono-mcp` stdio server (MCP 2026-07-28 and legacy clients) with prebuilt binaries for macOS, Linux and Windows.",
   "author": {

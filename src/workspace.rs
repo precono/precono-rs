@@ -103,6 +103,34 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Write a set of files atomically as one transaction. If a later write fails,
+/// earlier files are restored to their original bytes (or removed when they
+/// did not exist before the transaction).
+pub fn write_files_transactional(changes: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
+    let mut originals: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::with_capacity(changes.len());
+    for (path, bytes) in changes {
+        let original = std::fs::read(path).ok();
+        originals.push((path.clone(), original));
+        if let Err(error) = write_atomic(path, bytes) {
+            for (previous, original) in originals.iter().rev() {
+                match original {
+                    Some(data) => {
+                        let _ = write_atomic(previous, data);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(previous);
+                    }
+                }
+            }
+            return Err(format!(
+                "{error}; rolled back {} previously written file(s)",
+                originals.len().saturating_sub(1)
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +140,27 @@ mod tests {
         let root = std::env::temp_dir();
         let error = resolve_artifact(&root, "../etc/passwd").unwrap_err();
         assert!(error.contains("escapes"), "{error}");
+    }
+    #[test]
+    fn transactional_writes_roll_back_on_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "precono-transaction-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let first = base.join("a.txt");
+        std::fs::write(&first, "original").unwrap();
+        let missing_parent = base.join("missing").join("b.txt");
+        let changes = vec![
+            (first.clone(), b"updated".to_vec()),
+            (missing_parent, b"new".to_vec()),
+        ];
+        let error = write_files_transactional(&changes).unwrap_err();
+        assert!(error.contains("rolled back"), "{error}");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "original");
     }
 }

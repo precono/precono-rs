@@ -36,6 +36,12 @@ else
   tmp="$(mktemp -d)"
   trap 'rm -r "${tmp}"' EXIT
   curl -fsSL "${url}" -o "${tmp}/precono.tar.gz"
+  curl -fsSL "${base}/v${version}/SHA256SUMS" -o "${tmp}/SHA256SUMS"
+  bash "${action_root}/scripts/verify-checksum.sh" \
+    "${tmp}/precono.tar.gz" "${tmp}/SHA256SUMS" "precono-${version}-${target}.tar.gz"
+  if command -v gh >/dev/null 2>&1; then
+    gh attestation verify "${tmp}/precono.tar.gz" --repo precono/precono-rs >/dev/null
+  fi
   tar -xzf "${tmp}/precono.tar.gz" -C "${tmp}"
   cli="${tmp}/precono-${version}-${target}/precono"
   if [ ! -x "${cli}" ]; then
@@ -125,6 +131,16 @@ if [ -n "${baseline_path}" ]; then
   merge_args+=("${diag}")
   "${cli}" "${merge_args[@]}"
   mv "${filtered}" "${diag}"
+fi
+
+max_classification="${PRECONO_MAX_CLASSIFICATION:-}"
+if [ -n "${max_classification}" ]; then
+  redaction_mode="${PRECONO_REDACTION_MODE:-redact}"
+  boundary_out="${work_dir}/boundary.json"
+  "${cli}" collect --merge --output "${boundary_out}" \
+    --max-classification "${max_classification}" \
+    --redaction-mode "${redaction_mode}" "${diag}"
+  mv "${boundary_out}" "${diag}"
 fi
 
 "${cli}" report --format github-annotations "${diag}" > "${out_dir}/annotations.txt"

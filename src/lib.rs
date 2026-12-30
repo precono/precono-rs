@@ -83,7 +83,7 @@ pub use classification::{
     resolve_classification, RedactionMode,
 };
 pub use classification::{Applicability, Classification};
-pub use config::{CheckConfig, ProjectConfig, DEFAULT_CONFIG_RELATIVE};
+pub use config::{AdapterConfig, CheckConfig, ProjectConfig, DEFAULT_CONFIG_RELATIVE};
 pub use derived::{
     attestation, content_key, escalate_multiplicity, filter_by_artifacts, profile_digest, Baseline,
     BaselineDiff,

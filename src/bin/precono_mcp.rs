@@ -14,7 +14,8 @@ use precono::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -26,12 +27,16 @@ const LEGACY_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2
 const SERVER_NAME: &str = "precono-mcp";
 const CACHE_TTL_MS: u64 = 3_600_000;
 const SCHEMA_PATH: &str = "0.3";
-const INSTRUCTIONS: &str = "Precono is the shared diagnostics and logging-channel contract (schema 0.3.0). Use precono_validate to check Precono JSON documents (Diagnostic, Location, Channel, LogEvent, Diagnostics, Provenance, StreamEnvelope, Policy or profile), precono_migrate to upgrade schema 0.1/0.2 documents, precono_fix to apply safe diagnostic edits to source texts, precono_agent_context to render diagnostics for agents, precono_ci_format for CI-native outputs, and precono_schema / resources for the embedded schema. Workspace tools (precono_list_checks, precono_collect, precono_context, precono_preview_fix, precono_apply_fix, precono_verify) use the configured checks in .precono/config.json; writes require the server --allow-write flag. See https://www.precono.org/.";
+const INSTRUCTIONS: &str = "Precono is the shared diagnostics and logging-channel contract (schema 0.3.0). Use precono_validate to check Precono JSON documents (Diagnostic, Location, Channel, LogEvent, Diagnostics, Provenance, StreamEnvelope, Policy or profile), precono_migrate to upgrade schema 0.1/0.2 documents, precono_fix to apply safe diagnostic edits to source texts, precono_agent_context to render diagnostics for agents, precono_ci_format for CI-native outputs, and precono_schema / resources for the embedded schema. Workspace tools (precono_list_checks, precono_collect, precono_context, precono_preview_fix, precono_apply_fix, precono_verify) use the configured checks in .precono/config.json; writes require --allow-write and configured check execution requires --allow-exec. See https://www.precono.org/.";
 
 struct ServerState {
     workspace: PathBuf,
     config_override: Option<PathBuf>,
     allow_write: bool,
+    allow_exec: bool,
+    trusted_config_hashes: Vec<String>,
+    http_addr: Option<String>,
+    http_token: Option<String>,
     limits: RunLimits,
     profiles: Vec<Value>,
     max_classification: Option<Classification>,
@@ -39,9 +44,9 @@ struct ServerState {
 }
 
 impl ServerState {
-    fn load_config(&self) -> Result<ProjectConfig, String> {
-        let path = match &self.config_override {
-            Some(path) => path.clone(),
+    fn config_path(&self) -> Result<PathBuf, String> {
+        match &self.config_override {
+            Some(path) => Ok(path.clone()),
             None => {
                 let candidate = self.workspace.join(precono::DEFAULT_CONFIG_RELATIVE);
                 if !candidate.is_file() {
@@ -50,9 +55,45 @@ impl ServerState {
                         self.workspace.display()
                     ));
                 }
-                candidate
+                Ok(candidate)
             }
-        };
+        }
+    }
+
+    fn verify_config_trust(&self, path: &std::path::Path) -> Result<(), String> {
+        if self.trusted_config_hashes.is_empty() {
+            return Ok(());
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let found = precono::sha256::sha256_hex(&bytes);
+        if self
+            .trusted_config_hashes
+            .iter()
+            .any(|expected| expected.eq_ignore_ascii_case(&found))
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "config {} does not match the pinned --trusted-config-sha256 digest (found {found}); refusing to use workspace checks",
+                path.display()
+            ))
+        }
+    }
+
+    fn require_exec(&self, operation: &str) -> Result<(), String> {
+        if self.allow_exec {
+            Ok(())
+        } else {
+            Err(format!(
+                "{operation} executes configured check commands; restart precono-mcp with --allow-exec to permit repository-defined commands"
+            ))
+        }
+    }
+
+    fn load_config(&self) -> Result<ProjectConfig, String> {
+        let path = self.config_path()?;
+        self.verify_config_trust(&path)?;
         ProjectConfig::load(&path, Some(&self.workspace))
     }
 
@@ -82,6 +123,7 @@ impl ServerState {
         &self,
         names: &[String],
     ) -> Result<(Vec<Diagnostic>, Vec<String>), String> {
+        self.require_exec("collecting workspace diagnostics")?;
         let config = self.load_config()?;
         let checks = self.selected_checks(&config, names)?;
         let check_names: Vec<String> = checks.iter().map(|check| check.name.clone()).collect();
@@ -271,6 +313,52 @@ fn diagnostics_input_schema() -> Value {
     })
 }
 
+fn diagnostic_list_schema() -> Value {
+    json!({
+        "type": "array",
+        "items": {"type": "object"}
+    })
+}
+
+fn verify_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "resolved": {"type": "integer", "minimum": 0},
+            "remaining": {"type": "integer", "minimum": 0},
+            "new": {"type": "integer", "minimum": 0},
+            "resolved_keys": {"type": "array", "items": {"type": "string"}},
+            "remaining_keys": {"type": "array", "items": {"type": "string"}},
+            "new_keys": {"type": "array", "items": {"type": "string"}},
+            "remaining_diagnostics": diagnostic_list_schema()
+        },
+        "required": ["resolved", "remaining", "new", "resolved_keys", "remaining_keys", "new_keys"]
+    })
+}
+
+fn fix_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "applied": {"type": "integer", "minimum": 0},
+            "skipped": {"type": "integer", "minimum": 0},
+            "changed_files": {"type": "array", "items": {"type": "string"}},
+            "diffs": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "artifact": {"type": "string"},
+                        "diff": {"type": "string"}
+                    },
+                    "required": ["artifact", "diff"]
+                }
+            }
+        },
+        "required": ["applied", "skipped", "changed_files", "diffs"]
+    })
+}
+
 fn tools() -> Vec<Value> {
     let schema_targets: Vec<&str> = EMBEDDED_SCHEMA_TARGETS.to_vec();
     vec![
@@ -314,7 +402,27 @@ fn tools() -> Vec<Value> {
                     "verify": {"type": "boolean", "default": false}
                 }
             },
-            "outputSchema": {"type": "object"},
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "applied": {"type": "integer", "minimum": 0},
+                    "skipped": {"type": "integer", "minimum": 0},
+                    "changed_files": {"type": "array", "items": {"type": "string"}},
+                    "diffs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "artifact": {"type": "string"},
+                                "diff": {"type": "string"}
+                            },
+                            "required": ["artifact", "diff"]
+                        }
+                    },
+                    "verification": verify_schema()
+                },
+                "required": ["applied", "skipped", "changed_files", "diffs"]
+            },
             "annotations": write_annotations("Preview or apply safe fixes")
         }),
         json!({
@@ -374,7 +482,16 @@ fn tools() -> Vec<Value> {
                     }
                 }
             },
-            "outputSchema": {"type": "object"},
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "schema_version": {"type": "string"},
+                    "diagnostics": diagnostic_list_schema(),
+                    "count": {"type": "integer", "minimum": 0},
+                    "checks": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["schema_version", "diagnostics", "count", "checks"]
+            },
             "annotations": annotations("Collect workspace diagnostics")
         }),
         json!({
@@ -401,7 +518,16 @@ fn tools() -> Vec<Value> {
                     }
                 }
             },
-            "outputSchema": {"type": "object"},
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "context": {"type": "string"},
+                    "count": {"type": "integer", "minimum": 0},
+                    "total": {"type": "integer", "minimum": 0},
+                    "checks": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["context", "count", "total", "checks"]
+            },
             "annotations": annotations("Render workspace agent context")
         }),
         json!({
@@ -437,7 +563,24 @@ fn tools() -> Vec<Value> {
             "title": "List workspace checks",
             "description": "List the named checks configured in .precono/config.json for this workspace without running them.",
             "inputSchema": {"type": "object", "properties": {}},
-            "outputSchema": {"type": "object"},
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "checks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "preset": {"type": "string"},
+                                "description": {"type": "string"}
+                            },
+                            "required": ["name", "preset"]
+                        }
+                    }
+                },
+                "required": ["checks"]
+            },
             "annotations": annotations("List workspace checks")
         }),
         json!({
@@ -451,7 +594,11 @@ fn tools() -> Vec<Value> {
                 },
                 "required": ["document"]
             },
-            "outputSchema": {"type": "object"},
+            "outputSchema": {
+                "type": "object",
+                "description": "Migrated Precono document.",
+                "additionalProperties": true
+            },
             "annotations": annotations("Migrate document")
         }),
         json!({
@@ -484,7 +631,7 @@ fn tools() -> Vec<Value> {
                     "checks": {"type": "array", "items": {"type": "string"}}
                 }
             },
-            "outputSchema": {"type": "object"},
+            "outputSchema": fix_output_schema(),
             "annotations": annotations("Preview safe fix diffs")
         }),
         json!({
@@ -525,7 +672,26 @@ fn tools() -> Vec<Value> {
                     }
                 }
             },
-            "outputSchema": {"type": "object"},
+            "outputSchema": {
+                "type": "object",
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "targets": {"type": "array", "items": {"type": "string"}}
+                        },
+                        "required": ["targets"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "target": {"type": "string"},
+                            "document": {"type": "object"}
+                        },
+                        "required": ["target", "document"]
+                    }
+                ]
+            },
             "annotations": annotations("Read embedded schema")
         }),
         json!({
@@ -589,10 +755,85 @@ fn tools() -> Vec<Value> {
                 },
                 "required": ["before"]
             },
-            "outputSchema": {"type": "object"},
+            "outputSchema": verify_schema(),
             "annotations": annotations("Verify fixes against workspace checks")
         }),
     ]
+}
+
+fn prompts() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "precono_triage",
+            "title": "Triage workspace diagnostics",
+            "description": "List configured checks, collect workspace diagnostics and summarize actionable findings for the user.",
+            "arguments": [
+                {
+                    "name": "checks",
+                    "description": "Optional comma-separated configured check names.",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "precono_repair",
+            "title": "Repair safe workspace fixes",
+            "description": "Preview safe fixes, obtain user consent before writing, apply and verify the result.",
+            "arguments": [
+                {
+                    "name": "check",
+                    "description": "Optional configured check name to run and verify.",
+                    "required": false
+                }
+            ]
+        }),
+    ]
+}
+
+fn prompt_result(name: &str, arguments: &Value) -> Result<Value, RpcError> {
+    let checks = arguments
+        .get("checks")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let check = arguments.get("check").and_then(Value::as_str).unwrap_or("");
+    let (description, text) = match name {
+        "precono_triage" => (
+            "Triage configured workspace diagnostics with Precono.",
+            format!(
+                "Use the Precono workspace workflow. Start with precono_list_checks to inspect configured checks. Then call precono_collect (or precono_context with a token budget) to collect normalized diagnostics. The server requires --allow-exec before it may execute repository-defined check commands; if execution is refused, ask the user to restart it with --allow-exec after reviewing .precono/config.json. {}Summarize findings by severity with code, message and location, respect classification/redaction settings, and do not invent diagnostics.",
+                if checks.is_empty() {
+                    String::new()
+                } else {
+                    format!("Focus on configured checks: {checks}. ")
+                }
+            ),
+        ),
+        "precono_repair" => (
+            "Preview, consent-gate, apply and verify safe fixes.",
+            format!(
+                "Use the Precono safe-repair workflow. Collect diagnostics with precono_collect or use supplied diagnostics, call precono_preview_fix, and show the proposed diff to the user. Never call precono_apply_fix with apply=true without explicit user confirmation, and only when the server has --allow-write. Apply safe fixes only; never request unsafe or manual edits. After applying, call precono_verify and report resolved, remaining and new counts (new regressions must be reported and are not a success). {}Respect classification redaction; do not exfiltrate secret-classified content.",
+                if check.is_empty() {
+                    String::new()
+                } else {
+                    format!("Use configured check `{check}` for collection and verification. ")
+                }
+            ),
+        ),
+        other => {
+            return Err(RpcError::new(
+                -32602,
+                format!("Unknown prompt: {other}"),
+                None,
+            ))
+        }
+    };
+    Ok(json!({
+        "description": description,
+        "messages": [{
+            "role": "user",
+            "content": {"type": "text", "text": text}
+        }]
+    }))
 }
 
 fn resources() -> Vec<Value> {
@@ -1007,6 +1248,7 @@ fn tool_apply_fix(state: &ServerState, args: &Map<String, Value>) -> Result<Tool
     let result = apply_fixes(&sources, &diagnostics, false);
     let mut diffs = Vec::new();
     let mut changed_files = Vec::new();
+    let mut changes: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
     for (artifact, updated) in &result.sources {
         if let Some(original) = sources.get(artifact) {
             if original != updated {
@@ -1016,11 +1258,12 @@ fn tool_apply_fix(state: &ServerState, args: &Map<String, Value>) -> Result<Tool
                 }
                 let (_key, path) =
                     precono::workspace::resolve_artifact(&state.workspace, artifact)?;
-                precono::workspace::write_atomic(&path, updated.as_bytes())?;
+                changes.push((path, updated.as_bytes().to_vec()));
                 changed_files.push(artifact.clone());
             }
         }
     }
+    precono::workspace::write_files_transactional(&changes)?;
     let mut output = json!({
         "applied": result.applied,
         "skipped": result.skipped,
@@ -1115,8 +1358,24 @@ fn tool_result_output(output: ToolOutput, modern: bool) -> Value {
 }
 
 fn tool_result_error(message: &str, modern: bool) -> Value {
+    let message = if message.trim().is_empty() {
+        "tool execution failed".to_string()
+    } else {
+        message.to_string()
+    };
+    let structured = json!({
+        "schema_version": precono::SCHEMA_VERSION,
+        "diagnostics": [{
+            "schema_version": precono::SCHEMA_VERSION,
+            "source": "mcp",
+            "code": "MCP_TOOL_ERROR",
+            "severity": "error",
+            "message": message
+        }]
+    });
     let result = json!({
         "content": [{"type": "text", "text": format!("Error: {message}")}],
+        "structuredContent": structured,
         "isError": true
     });
     modernize(result, modern, false)
@@ -1141,7 +1400,7 @@ fn handle_request(
             };
             Ok(json!({
                 "protocolVersion": protocol_version,
-                "capabilities": {"tools": {}, "resources": {}},
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                 "serverInfo": server_info(),
                 "instructions": INSTRUCTIONS
             }))
@@ -1149,7 +1408,7 @@ fn handle_request(
         "server/discover" => Ok(modernize(
             json!({
                 "supportedVersions": [MODERN_VERSION],
-                "capabilities": {"tools": {}, "resources": {}},
+                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                 "instructions": INSTRUCTIONS
             }),
             true,
@@ -1196,6 +1455,28 @@ fn handle_request(
                 Ok(output) => Ok(tool_result_output(output, modern)),
                 Err(message) => Ok(tool_result_error(&message, modern)),
             }
+        }
+        "prompts/list" => Ok(modernize(json!({"prompts": prompts()}), modern, true)),
+        "prompts/get" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Err(RpcError::new(
+                    -32602,
+                    "Invalid params: missing prompt name",
+                    None,
+                ));
+            };
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !arguments.is_object() && !arguments.is_null() {
+                return Err(RpcError::new(
+                    -32602,
+                    "Invalid params: prompt arguments must be an object",
+                    None,
+                ));
+            }
+            prompt_result(name, &arguments).map(|result| modernize(result, modern, false))
         }
         "resources/list" => Ok(modernize(json!({"resources": resources()}), modern, true)),
         "resources/templates/list" => Ok(modernize(json!({"resourceTemplates": []}), modern, true)),
@@ -1292,7 +1573,7 @@ fn send_message(out: &mut impl Write, message: &Value) -> io::Result<()> {
 }
 
 fn usage() -> String {
-    "Usage: precono-mcp [options]\n\nStdio Model Context Protocol server for Precono 0.3.0. Reads newline-delimited\nJSON-RPC 2.0 requests on stdin and writes newline-delimited responses on stdout.\nSupports MCP 2026-07-28 (server/discover) and legacy initialize clients.\n\nOptions:\n  --workspace DIR       Workspace root for workspace tools (default: cwd)\n  --config FILE         Path to .precono/config.json\n  --allow-write         Enable precono_apply_fix file writes (default: off)\n  --timeout SECONDS     Workspace command timeout (default: 120)\n  --max-output-bytes N  Per-command output cap (default: 8388608)\n  --profile FILE        Profile fragment JSON file (repeatable)\n  --registry FILE       Profile-registry JSON file (repeatable)\n  --max-classification LEVEL  Classification boundary for returned diagnostics\n  --redaction-mode MODE       redact (default) or drop\n  -h, --help            Show this help\n  -v, --version         Show the version\n"
+    "Usage: precono-mcp [options]\n\nStdio Model Context Protocol server for Precono 0.3.0. Reads newline-delimited\nJSON-RPC 2.0 requests on stdin and writes newline-delimited responses on stdout.\nSupports MCP 2026-07-28 (server/discover) and legacy initialize clients.\n\nOptions:\n  --workspace DIR       Workspace root for workspace tools (default: cwd)\n  --config FILE         Path to .precono/config.json\n  --allow-write         Enable precono_apply_fix file writes (default: off)\n  --allow-exec          Enable configured check command execution (default: off)\n  --trusted-config-sha256 HASH  Pin .precono/config.json SHA-256 (repeatable)\n  --timeout SECONDS     Workspace command timeout (default: 120)\n  --max-output-bytes N  Per-command output cap (default: 8388608)\n  --profile FILE        Profile fragment JSON file (repeatable)\n  --registry FILE       Profile-registry JSON file (repeatable)\n  --max-classification LEVEL  Classification boundary for returned diagnostics\n  --redaction-mode MODE       redact (default) or drop\n  --http ADDR           Serve stateless MCP over HTTP (e.g. 127.0.0.1:8765)\n  --http-token-env NAME Read bearer token from environment variable NAME\n                         (default: PRECONO_MCP_TOKEN)\n  --allow-unauthenticated-http  Allow HTTP transport without a bearer token\n                         (only for explicit local/trusted use)\n  -h, --help            Show this help\n  -v, --version         Show the version\n"
         .to_string()
 }
 
@@ -1300,6 +1581,11 @@ fn parse_server_state(args: &[String]) -> Result<Option<ServerState>, (i32, Stri
     let mut workspace: Option<PathBuf> = None;
     let mut config_override: Option<PathBuf> = None;
     let mut allow_write = false;
+    let mut allow_exec = false;
+    let mut trusted_config_hashes: Vec<String> = Vec::new();
+    let mut http_addr: Option<String> = None;
+    let mut http_token_env = "PRECONO_MCP_TOKEN".to_string();
+    let mut allow_unauthenticated_http = false;
     let mut timeout = 120u64;
     let mut max_output_bytes = 8 * 1024 * 1024usize;
     let mut profile_paths: Vec<String> = Vec::new();
@@ -1326,6 +1612,38 @@ fn parse_server_state(args: &[String]) -> Result<Option<ServerState>, (i32, Stri
             "--workspace" => workspace = Some(PathBuf::from(take(&mut index, "--workspace")?)),
             "--config" => config_override = Some(PathBuf::from(take(&mut index, "--config")?)),
             "--allow-write" => allow_write = true,
+            "--allow-exec" => allow_exec = true,
+            "--trusted-config-sha256" => {
+                let value = take(&mut index, "--trusted-config-sha256")?;
+                if value.len() != 64
+                    || !value.chars().all(|character| character.is_ascii_hexdigit())
+                {
+                    return Err((
+                        2,
+                        "precono-mcp: --trusted-config-sha256 must be a 64-character hex SHA-256"
+                            .to_string(),
+                    ));
+                }
+                trusted_config_hashes.push(value.to_ascii_lowercase());
+            }
+            "--http" => {
+                let value = take(&mut index, "--http")?;
+                if value.is_empty() {
+                    return Err((2, "precono-mcp: --http requires an ADDR".to_string()));
+                }
+                http_addr = Some(value);
+            }
+            "--http-token-env" => {
+                let value = take(&mut index, "--http-token-env")?;
+                if value.is_empty() {
+                    return Err((
+                        2,
+                        "precono-mcp: --http-token-env requires a variable name".to_string(),
+                    ));
+                }
+                http_token_env = value;
+            }
+            "--allow-unauthenticated-http" => allow_unauthenticated_http = true,
             "--timeout" => {
                 let value = take(&mut index, "--timeout")?;
                 timeout = value
@@ -1384,10 +1702,28 @@ fn parse_server_state(args: &[String]) -> Result<Option<ServerState>, (i32, Stri
             format!("precono-mcp: invalid profiles:\n{}", messages.join("\n")),
         ));
     }
+    let http_token = if http_addr.is_some() && !allow_unauthenticated_http {
+        let value = std::env::var(&http_token_env).unwrap_or_default();
+        if value.trim().is_empty() {
+            return Err((
+                2,
+                format!(
+                    "precono-mcp: HTTP transport requires a bearer token in ${http_token_env} or --allow-unauthenticated-http"
+                ),
+            ));
+        }
+        Some(value)
+    } else {
+        None
+    };
     Ok(Some(ServerState {
         workspace,
         config_override,
         allow_write,
+        allow_exec,
+        trusted_config_hashes,
+        http_addr,
+        http_token,
         limits: RunLimits {
             timeout: Some(Duration::from_secs(timeout)),
             max_output_bytes,
@@ -1396,6 +1732,280 @@ fn parse_server_state(args: &[String]) -> Result<Option<ServerState>, (i32, Stri
         max_classification,
         redaction_mode,
     }))
+}
+
+fn handle_json_value(state: &ServerState, value: &Value) -> Option<Value> {
+    match value {
+        Value::Array(items) => {
+            let mut responses = Vec::new();
+            for item in items {
+                if let Some(response) = handle_message(state, item) {
+                    responses.push(response);
+                }
+            }
+            if responses.is_empty() {
+                None
+            } else {
+                Some(Value::Array(responses))
+            }
+        }
+        _ => handle_message(state, value),
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: std::collections::BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<HttpRequest>> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            header_end = index;
+            break;
+        }
+        if buffer.len() > 64 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request headers too large",
+            ));
+        }
+    }
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let path = parts
+        .next()
+        .unwrap_or("/")
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .to_string();
+    let mut headers = std::collections::BTreeMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let content_length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > 8 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "request body too large",
+        ));
+    }
+    let body_start = header_end + 4;
+    let mut body = buffer[body_start..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    Ok(Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    }))
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn http_response_for(
+    state: &ServerState,
+    request: &HttpRequest,
+) -> (String, String, Vec<u8>, Vec<(&'static str, String)>) {
+    let json_type = "application/json".to_string();
+    if request.method == "GET" && request.path == "/healthz" {
+        return (
+            "200 OK".to_string(),
+            json_type,
+            br#"{"status":"ok","service":"precono-mcp"}"#.to_vec(),
+            Vec::new(),
+        );
+    }
+    if request.method == "GET" && request.path == "/.well-known/oauth-protected-resource" {
+        let host = request
+            .headers
+            .get("host")
+            .cloned()
+            .unwrap_or_else(|| "localhost".to_string());
+        let public = std::env::var("PRECONO_MCP_PUBLIC_URL")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("http://{host}"));
+        let resource = format!("{}/mcp", public.trim_end_matches('/'));
+        let mut metadata = Map::new();
+        metadata.insert("resource".to_string(), json!(resource));
+        metadata.insert("bearer_methods_supported".to_string(), json!(["header"]));
+        if let Ok(servers) = std::env::var("PRECONO_MCP_AUTHORIZATION_SERVER") {
+            let servers: Vec<String> = servers
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .collect();
+            if !servers.is_empty() {
+                metadata.insert("authorization_servers".to_string(), json!(servers));
+            }
+        }
+        return (
+            "200 OK".to_string(),
+            json_type,
+            serde_json::to_vec(&Value::Object(metadata)).unwrap_or_default(),
+            Vec::new(),
+        );
+    }
+    if request.path != "/mcp" && request.path != "/" {
+        return (
+            "404 Not Found".to_string(),
+            json_type,
+            br#"{"error":"not_found"}"#.to_vec(),
+            Vec::new(),
+        );
+    }
+    if request.method != "POST" {
+        return (
+            "405 Method Not Allowed".to_string(),
+            json_type,
+            br#"{"error":"method_not_allowed"}"#.to_vec(),
+            vec![("Allow", "POST".to_string())],
+        );
+    }
+    if let Some(token) = &state.http_token {
+        let expected = format!("Bearer {token}");
+        let authorized = request
+            .headers
+            .get("authorization")
+            .map(|value| value.eq_ignore_ascii_case(&expected))
+            .unwrap_or(false);
+        if !authorized {
+            return (
+                "401 Unauthorized".to_string(),
+                json_type,
+                br#"{"error":"unauthorized"}"#.to_vec(),
+                vec![(
+                    "WWW-Authenticate",
+                    "Bearer resource_metadata=\"/.well-known/oauth-protected-resource\""
+                        .to_string(),
+                )],
+            );
+        }
+    }
+    let value: Value = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(error) => {
+            let response = error_response(
+                Value::Null,
+                &RpcError::new(-32700, format!("Parse error: {error}"), None),
+            );
+            return (
+                "200 OK".to_string(),
+                json_type,
+                serde_json::to_vec(&response).unwrap_or_default(),
+                Vec::new(),
+            );
+        }
+    };
+    match handle_json_value(state, &value) {
+        Some(response) => (
+            "200 OK".to_string(),
+            json_type,
+            serde_json::to_vec(&response).unwrap_or_default(),
+            Vec::new(),
+        ),
+        None => (
+            "202 Accepted".to_string(),
+            json_type,
+            Vec::new(),
+            Vec::new(),
+        ),
+    }
+}
+
+fn run_http_server(state: &ServerState, address: &str) -> i32 {
+    let listener = match TcpListener::bind(address) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("precono-mcp: cannot listen on {address}: {error}");
+            return 1;
+        }
+    };
+    eprintln!(
+        "precono-mcp: HTTP transport listening on http://{} (stateless POST /mcp)",
+        listener
+            .local_addr()
+            .map(|addr| addr.to_string())
+            .unwrap_or_else(|_| address.to_string())
+    );
+    for connection in listener.incoming() {
+        let mut stream = match connection {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("precono-mcp: accept error: {error}");
+                continue;
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let request = match read_http_request(&mut stream) {
+            Ok(Some(request)) => request,
+            Ok(None) => continue,
+            Err(error) => {
+                let _ = write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    format!("{{\"error\":\"{}\"}}", error).as_bytes(),
+                    &[],
+                );
+                continue;
+            }
+        };
+        let (status, content_type, body, headers) = http_response_for(state, &request);
+        let header_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let _ = write_http_response(&mut stream, &status, &content_type, &body, &header_refs);
+    }
+    0
 }
 
 fn main() {
@@ -1409,6 +2019,9 @@ fn main() {
             std::process::exit(code);
         }
     };
+    if let Some(address) = state.http_addr.clone() {
+        std::process::exit(run_http_server(&state, &address));
+    }
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = io::stdout();
@@ -1428,7 +2041,7 @@ fn main() {
             continue;
         }
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(message) => handle_message(&state, &message),
+            Ok(message) => handle_json_value(&state, &message),
             Err(error) => Some(error_response(
                 Value::Null,
                 &RpcError::new(-32700, format!("Parse error: {error}"), None),

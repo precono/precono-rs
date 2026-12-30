@@ -45,7 +45,7 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-latest
           - target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: macos-latest
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
     steps:
@@ -157,8 +157,9 @@ jobs:
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes
           fi
+          (cd dist && sha256sum *.tar.gz *.mcpb packages/precono.rb packages/scoop-precono.json > SHA256SUMS)
           gh release upload "$tag" dist/*.tar.gz dist/*.mcpb \
-            dist/packages/precono.rb dist/packages/scoop-precono.json --clobber
+            dist/packages/precono.rb dist/packages/scoop-precono.json dist/SHA256SUMS --clobber
 
   publish-packages:
     needs: [github-release, packages]

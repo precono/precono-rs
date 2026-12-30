@@ -4,6 +4,7 @@
 //! precono validate [--profile FILE]... [--registry FILE]... [--strict] FILE...
 //! precono canonicalize FILE
 //! precono collect --merge [--profile FILE]... [--registry FILE]... [--strict] [--output FILE] FILE...
+//! precono run / report / profile / repair / fix / migrate / schema / version
 //! ```
 //!
 //! Exit codes: 0 ok, 1 validation/parse error, 2 usage/IO error.
@@ -48,6 +49,7 @@ Commands:
   version       Show the precono version
   migrate       Migrate a schema 0.1/0.2 document to schema 0.3.0
   fix           Apply machine-applicable fix edits to source files
+  repair        Run a configured check, apply safe fixes and verify in rounds
 
 Options:
   -h, --help     Show this help
@@ -77,6 +79,7 @@ fn run(args: &[String]) -> i32 {
         Some("schema") => run_schema(&args[1..]),
         Some("migrate") => run_migrate(&args[1..]),
         Some("fix") => run_fix(&args[1..]),
+        Some("repair") => run_repair(&args[1..]),
         Some(other) => {
             eprintln!("precono: unknown command: {other}");
             eprint!("{}", usage());
@@ -187,7 +190,7 @@ Options:
   --in-place           Rewrite changed artifact files in place
   --diff               Print a unified diff preview and write nothing
   --verify CHECK       After --in-place, run configured CHECK and report
-                       resolved/remaining diagnostics (exit 1 if any remain)
+                       resolved/remaining diagnostics (exit 1 if any remain or new regressions appear)
   --config FILE        Path to .precono/config.json for --verify
   -h, --help           Show this help
 "
@@ -338,16 +341,15 @@ fn run_fix(args: &[String]) -> i32 {
         return EXIT_OK;
     }
     if in_place {
+        let mut changes: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
         for (artifact, text) in &result.sources {
             if sources.get(artifact).map(String::as_str) != Some(text.as_str()) {
-                if let Err(error) = precono::workspace::write_atomic(
-                    std::path::Path::new(artifact),
-                    text.as_bytes(),
-                ) {
-                    eprintln!("precono fix: {error}");
-                    return EXIT_USAGE;
-                }
+                changes.push((std::path::PathBuf::from(artifact), text.as_bytes().to_vec()));
             }
+        }
+        if let Err(error) = precono::workspace::write_files_transactional(&changes) {
+            eprintln!("precono fix: {error}");
+            return EXIT_USAGE;
         }
     }
     let mut verification = None;
@@ -383,7 +385,7 @@ fn run_fix(args: &[String]) -> i32 {
         let resolved_keys: Vec<String> = before_keys.difference(&after_keys).cloned().collect();
         let remaining_keys: Vec<String> = before_keys.intersection(&after_keys).cloned().collect();
         let new_keys: Vec<String> = after_keys.difference(&before_keys).cloned().collect();
-        if !remaining_keys.is_empty() {
+        if !remaining_keys.is_empty() || !new_keys.is_empty() {
             verify_exit = EXIT_INVALID;
         }
         verification = Some(serde_json::json!({
@@ -409,6 +411,277 @@ fn run_fix(args: &[String]) -> i32 {
     }
     println!("{}", canonical_json(&output));
     verify_exit
+}
+
+fn repair_usage() -> String {
+    "Usage: precono repair --check NAME [options]
+
+Run a configured check, apply safe machine-applicable fixes in place, rerun
+the check and verify the result for up to --max-rounds rounds. Exits 1 when
+diagnostics remain or new regressions appear; exits 0 when resolved.
+
+Options:
+  --check NAME         Configured check from .precono/config.json (required)
+  --max-rounds N       Maximum apply/verify rounds (default: 3)
+  --config FILE        Path to .precono/config.json (default: search upward)
+  --unsafe             Also apply fixes whose applicability is unsafe
+  --output FILE        Write the JSON repair report to FILE instead of stdout
+  -h, --help           Show this help
+"
+    .to_string()
+}
+
+fn repair_keys(diagnostics: &[Diagnostic]) -> BTreeSet<String> {
+    diagnostics
+        .iter()
+        .map(|diagnostic| precono::content_key(diagnostic, None))
+        .collect()
+}
+
+fn run_repair(args: &[String]) -> i32 {
+    let mut check_name: Option<String> = None;
+    let mut max_rounds: usize = 3;
+    let mut config_path: Option<String> = None;
+    let mut output_path: Option<String> = None;
+    let mut unsafe_edits = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-h" | "--help" => {
+                print!("{}", repair_usage());
+                return EXIT_OK;
+            }
+            "--check" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono repair: --check requires a CHECK name");
+                    return EXIT_USAGE;
+                };
+                check_name = Some(value.clone());
+            }
+            "--max-rounds" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono repair: --max-rounds requires a number");
+                    return EXIT_USAGE;
+                };
+                max_rounds = match value.parse::<usize>() {
+                    Ok(number) if number > 0 => number,
+                    _ => {
+                        eprintln!("precono repair: --max-rounds must be a positive integer");
+                        return EXIT_USAGE;
+                    }
+                };
+            }
+            "--config" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono repair: --config requires a FILE");
+                    return EXIT_USAGE;
+                };
+                config_path = Some(value.clone());
+            }
+            "--output" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono repair: --output requires a FILE");
+                    return EXIT_USAGE;
+                };
+                output_path = Some(value.clone());
+            }
+            "--unsafe" => unsafe_edits = true,
+            other => {
+                eprintln!("precono repair: unknown argument: {other}");
+                eprint!("{}", repair_usage());
+                return EXIT_USAGE;
+            }
+        }
+        index += 1;
+    }
+    let Some(check_name) = check_name else {
+        eprintln!("precono repair: --check NAME is required");
+        return EXIT_USAGE;
+    };
+    let config_file = match config_path {
+        Some(path) => std::path::PathBuf::from(path),
+        None => match std::env::current_dir()
+            .ok()
+            .and_then(|cwd| ProjectConfig::find_from(&cwd))
+        {
+            Some(path) => path,
+            None => {
+                eprintln!("precono repair: no .precono/config.json found");
+                return EXIT_USAGE;
+            }
+        },
+    };
+    let config = match ProjectConfig::load(&config_file, None) {
+        Ok(config) => config,
+        Err(message) => {
+            eprintln!("precono repair: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    let check = match config.check(&check_name) {
+        Ok(check) => check.clone(),
+        Err(message) => {
+            eprintln!("precono repair: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    let check_cwd = match config.resolve_cwd(&check) {
+        Ok(cwd) => cwd,
+        Err(message) => {
+            eprintln!("precono repair: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    let limits = RunLimits::default();
+    let run_once = |check: &precono::CheckConfig| -> Result<Vec<Diagnostic>, String> {
+        let run = run_check(check, &config.root_dir, &limits)?;
+        if !run.passthrough.is_empty() {
+            let _ = std::io::stderr().write_all(&run.passthrough);
+        }
+        Ok(run.diagnostics)
+    };
+    let initial = match run_once(&check) {
+        Ok(diagnostics) => diagnostics,
+        Err(message) => {
+            eprintln!("precono repair: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    let initial_keys = repair_keys(&initial);
+    let mut current = initial;
+    let mut total_applied = 0usize;
+    let mut total_skipped = 0usize;
+    let mut changed_all: BTreeSet<String> = BTreeSet::new();
+    let mut round_details: Vec<Value> = Vec::new();
+    for round in 1..=max_rounds {
+        if current.is_empty() {
+            break;
+        }
+        let current_values: Vec<Value> = current
+            .iter()
+            .map(|diagnostic| diagnostic.to_value())
+            .collect();
+        let mut sources: BTreeMap<String, String> = BTreeMap::new();
+        let mut artifact_paths: BTreeMap<String, std::path::PathBuf> = BTreeMap::new();
+        for diagnostic in &current_values {
+            let Some(edits) = diagnostic
+                .get("fix")
+                .and_then(|fix| fix.get("edits"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for edit in edits {
+                let Some(artifact) = edit
+                    .pointer("/location/artifact")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                else {
+                    continue;
+                };
+                if sources.contains_key(artifact) {
+                    continue;
+                }
+                let resolved = precono::workspace::resolve_artifact(&check_cwd, artifact)
+                    .or_else(|_| precono::workspace::resolve_artifact(&config.root_dir, artifact));
+                let (_, path) = match resolved {
+                    Ok(value) => value,
+                    Err(message) => {
+                        eprintln!("precono repair: {message}");
+                        return EXIT_USAGE;
+                    }
+                };
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        eprintln!("precono repair: cannot read artifact `{artifact}`: {error}");
+                        return EXIT_USAGE;
+                    }
+                };
+                sources.insert(artifact.to_string(), text);
+                artifact_paths.insert(artifact.to_string(), path);
+            }
+        }
+        if sources.is_empty() {
+            break;
+        }
+        let result = precono::apply_fixes(&sources, &current_values, unsafe_edits);
+        let mut changes: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+        let mut round_changed = Vec::new();
+        for (artifact, updated) in &result.sources {
+            if sources.get(artifact).map(String::as_str) != Some(updated.as_str()) {
+                if let Some(path) = artifact_paths.get(artifact) {
+                    changes.push((path.clone(), updated.as_bytes().to_vec()));
+                    round_changed.push(artifact.clone());
+                }
+            }
+        }
+        if result.applied == 0 || changes.is_empty() {
+            break;
+        }
+        if let Err(error) = precono::workspace::write_files_transactional(&changes) {
+            eprintln!("precono repair: {error}");
+            return EXIT_USAGE;
+        }
+        total_applied += result.applied;
+        total_skipped += result.skipped;
+        for artifact in &round_changed {
+            changed_all.insert(artifact.clone());
+        }
+        round_details.push(serde_json::json!({
+            "round": round,
+            "applied": result.applied,
+            "skipped": result.skipped,
+            "changed_files": round_changed
+        }));
+        current = match run_once(&check) {
+            Ok(diagnostics) => diagnostics,
+            Err(message) => {
+                eprintln!("precono repair: {message}");
+                return EXIT_USAGE;
+            }
+        };
+    }
+    let after_keys = repair_keys(&current);
+    let resolved_keys: Vec<String> = initial_keys.difference(&after_keys).cloned().collect();
+    let remaining_keys: Vec<String> = initial_keys.intersection(&after_keys).cloned().collect();
+    let new_keys: Vec<String> = after_keys.difference(&initial_keys).cloned().collect();
+    let failed = !remaining_keys.is_empty() || !new_keys.is_empty();
+    let output = serde_json::json!({
+        "check": check_name,
+        "rounds": round_details.len(),
+        "applied": total_applied,
+        "skipped": total_skipped,
+        "resolved": resolved_keys.len(),
+        "remaining": remaining_keys.len(),
+        "new": new_keys.len(),
+        "resolved_keys": resolved_keys,
+        "remaining_keys": remaining_keys,
+        "new_keys": new_keys,
+        "changed_files": changed_all.into_iter().collect::<Vec<_>>(),
+        "round_details": round_details
+    });
+    let mut text = canonical_json(&output);
+    text.push('\n');
+    if let Some(path) = output_path {
+        if let Err(error) =
+            precono::workspace::write_atomic(std::path::Path::new(&path), text.as_bytes())
+        {
+            eprintln!("precono repair: {error}");
+            return EXIT_USAGE;
+        }
+    } else {
+        print!("{text}");
+    }
+    if failed {
+        EXIT_INVALID
+    } else {
+        EXIT_OK
+    }
 }
 
 const ENVELOPE_EXCLUDED_KEYS: [&str; 6] =
@@ -1495,6 +1768,7 @@ fn run_run(args: &[String]) -> i32 {
             command,
             cwd: None,
             description: None,
+            adapter: None,
         };
         let result = match run_check(&check, &root, &limits) {
             Ok(result) => result,

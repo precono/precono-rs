@@ -537,7 +537,7 @@ fn otlp_http_sink_posts_otlp_json() {
 fn otlp_http_sink_reports_http_errors() {
     let (uri, handle) = serve_one_otlp("500 Internal Server Error");
     let input = encode(&[diagnostic("ACME_PARSE_ERROR", "error", "m", "acme")]);
-    let output = run_strs(&["--sink", &uri], &input);
+    let output = run_strs(&["--sink", &uri, "--http-retries", "0"], &input);
     let _ = handle.join();
     assert_eq!(code(&output), 1);
     assert!(stderr(&output).contains("HTTP 500"), "{}", stderr(&output));
@@ -980,7 +980,7 @@ fn classification_from_profile_extension_and_dry_run_metrics() {
     assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
     let value: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
     assert_eq!(value["message"], "[redacted]");
-    assert_eq!(value["metadata"]["acme.secret_note"], "[redacted]");
+    assert_eq!(value["metadata"], json!({"[redacted]": "[redacted]"}));
 
     let metrics = dir.join("dry-metrics.json");
     let output = run_strs(
@@ -1002,4 +1002,84 @@ fn classification_from_profile_extension_and_dry_run_metrics() {
     let metrics_value: Value =
         serde_json::from_str(&fs::read_to_string(&metrics).unwrap()).unwrap();
     assert_eq!(metrics_value["redacted"], 1);
+}
+
+#[test]
+fn otlp_http_sink_retries_transient_failure_and_sends_headers() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut buffer).expect("read");
+                if read == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buffer[..read]);
+                if let Some(index) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..index]);
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            if name.eq_ignore_ascii_case("content-length") {
+                                value.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < index + 4 + length {
+                        let read = stream.read(&mut buffer).expect("read body");
+                        if read == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buffer[..read]);
+                    }
+                    break;
+                }
+            }
+            requests.push(String::from_utf8_lossy(&raw).into_owned());
+            let status = if attempt == 0 {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            };
+            stream.write_all(status.as_bytes()).expect("write response");
+        }
+        tx.send(requests).ok();
+    });
+    let uri = format!("otlp-http://{addr}/v1/logs");
+    let input = encode(&[diagnostic("ACME_PARSE_ERROR", "error", "retry me", "acme")]);
+    let output = run_strs(
+        &[
+            "--sink",
+            &uri,
+            "--http-retries",
+            "2",
+            "--http-retry-delay-ms",
+            "10",
+            "--http-header",
+            "Authorization=Bearer test-token",
+        ],
+        &input,
+    );
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let requests = rx.recv().expect("requests");
+    server.join().expect("server thread");
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].starts_with("POST /v1/logs HTTP/1.1"));
+    assert!(
+        requests[1].contains("Authorization: Bearer test-token"),
+        "{}",
+        requests[1]
+    );
 }

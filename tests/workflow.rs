@@ -980,3 +980,244 @@ fn run_preset_relativizes_absolute_artifacts_inside_check_cwd() {
     );
     assert!(diagnostic["fix"]["edits"][0]["location"]["range"]["start"]["offset"].is_number());
 }
+
+#[test]
+fn run_scrubs_secret_environment_variables() {
+    #[cfg(not(windows))]
+    let command = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "printf 'src/a.c:1:1: warning: token=%s [-Wtoken]\\n' \"${GITHUB_TOKEN:-missing}\" >&2"
+            .to_string(),
+    ];
+    #[cfg(windows)]
+    let command = vec![
+        "powershell".to_string(),
+        "-NoProfile".to_string(),
+        "-Command".to_string(),
+        "[Console]::Error.WriteLine('src/a.c:1:1: warning: token=' + $env:GITHUB_TOKEN + ' [-Wtoken]')".to_string(),
+    ];
+    let dir = TempDir::new("run-env-scrub");
+    let mut args = vec![
+        "run".to_string(),
+        "--preset".to_string(),
+        "clang".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(command);
+    let output = Command::new(bin())
+        .current_dir(dir.path())
+        .env("GITHUB_TOKEN", "super-secret-token")
+        .args(&args)
+        .output()
+        .expect("run precono");
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let message = payload["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(!message.contains("super-secret-token"), "{message}");
+    assert!(message.contains("token="), "{message}");
+}
+
+#[test]
+fn fix_verify_fails_on_new_regressions() {
+    let dir = TempDir::new("fix-verify-new");
+    let artifact = dir.write("a.txt", "foo\n");
+    let before = dir.write(
+        "before.json",
+        &diagnostics_payload(vec![json!({
+            "code": "ACME_FIX",
+            "severity": "warning",
+            "message": "replace foo",
+            "source": "acme",
+            "location": {"artifact": "a.txt"},
+            "fix": {
+                "applicability": "safe",
+                "edits": [{
+                    "location": {
+                        "artifact": "a.txt",
+                        "range": {"start": {"offset": 0}, "end": {"offset": 3}}
+                    },
+                    "replacement": "bar"
+                }]
+            }
+        })])
+        .to_string(),
+    );
+    let after = dir.write(
+        "after.json",
+        &diagnostics_payload(vec![sample_diagnostic(
+            "ACME_REGRESSION",
+            "error",
+            Some("a.txt"),
+        )])
+        .to_string(),
+    );
+    let config = dir.write(
+        "config.json",
+        &json!({
+            "checks": {
+                "lint": {
+                    "preset": "sarif",
+                    "command": [bin(), "report", "--format", "sarif", &path_str(&after)]
+                }
+            }
+        })
+        .to_string(),
+    );
+    let output = run_strs_in(
+        dir.path(),
+        &[
+            "fix",
+            "--in-place",
+            "--verify",
+            "lint",
+            "--config",
+            &path_str(&config),
+            &path_str(&before),
+            "a.txt",
+        ],
+    );
+    assert_eq!(code(&output), 1, "stderr: {}", stderr(&output));
+    let result: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(result["verification"]["remaining"], 0);
+    assert_eq!(result["verification"]["new"], 1);
+    assert_eq!(result["verification"]["resolved"], 1);
+    assert_eq!(fs::read_to_string(&artifact).unwrap(), "bar\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_command_applies_safe_fixes_in_rounds() {
+    let dir = TempDir::new("repair-rounds");
+    let artifact = dir.join("a.txt");
+    fs::write(&artifact, "foo\n").unwrap();
+    let script = dir.join("check.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nif grep -q foo a.txt 2>/dev/null; then\n  printf '%s' '[{\"code\":\"F001\",\"message\":\"replace foo\",\"filename\":\"a.txt\",\"location\":{\"row\":1,\"column\":1},\"end_location\":{\"row\":1,\"column\":4},\"severity\":\"error\",\"fix\":{\"applicability\":\"safe\",\"message\":\"replace foo with bar\",\"edits\":[{\"content\":\"bar\",\"location\":{\"row\":1,\"column\":1},\"end_location\":{\"row\":1,\"column\":4}}]}}]'\nelse\n  printf '[]'\nfi\n",
+    )
+    .unwrap();
+    let precono_dir = dir.join(".precono");
+    fs::create_dir_all(&precono_dir).unwrap();
+    fs::write(
+        precono_dir.join("config.json"),
+        json!({
+            "checks": {
+                "lint": {
+                    "preset": "ruff",
+                    "command": ["sh", path_str(&script)]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = run_strs_in(dir.path(), &["repair", "--check", "lint"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let result: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(result["applied"], 1);
+    assert_eq!(result["resolved"], 1);
+    assert_eq!(result["remaining"], 0);
+    assert_eq!(result["new"], 0);
+    assert_eq!(result["rounds"], 1);
+    assert_eq!(fs::read_to_string(&artifact).unwrap(), "bar\n");
+}
+
+#[test]
+fn run_configured_custom_json_and_regex_adapters() {
+    let dir = TempDir::new("run-custom-adapters");
+    let json_path = dir.write(
+        "tool.json",
+        r#"{"results":[{"rule":"X1","msg":"bad thing","level":"error","path":"src/a.py","line":3,"col":4,"end_line":3,"end_col":9,"notes":["fix it"]}]}"#,
+    );
+    let text_path = dir.write(
+        "tool.txt",
+        "src/b.c:5:2: warning: RX001: careful [-Wcareful]\n",
+    );
+    let json_command = fixture_command(&json_path, 0);
+    let regex_command = fixture_command(&text_path, 0);
+    let config = dir.write(
+        "config.json",
+        &json!({
+            "checks": {
+                "json-tool": {
+                    "preset": "custom",
+                    "command": json_command,
+                    "adapter": {
+                        "format": "json",
+                        "items": "results",
+                        "source": "myjson",
+                        "fields": {
+                            "code": "rule",
+                            "message": "msg",
+                            "severity": "level",
+                            "file": "path",
+                            "line": "line",
+                            "column": "col",
+                            "end_line": "end_line",
+                            "end_column": "end_col",
+                            "notes": "notes"
+                        }
+                    }
+                },
+                "regex-tool": {
+                    "preset": "custom",
+                    "command": regex_command,
+                    "adapter": {
+                        "format": "regex",
+                        "source": "myregex",
+                        "code_prefix": "RX",
+                        "pattern": "^(?P<file>[^:]+):(?P<line>[0-9]+):(?P<column>[0-9]+): (?P<severity>[a-z]+): (?P<code>[A-Z0-9_]+): (?P<message>.*)$"
+                    }
+                }
+            }
+        })
+        .to_string(),
+    );
+    let output = run_strs_in(
+        dir.path(),
+        &["run", "--all-checks", "--config", &path_str(&config)],
+    );
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let diagnostics = payload["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2);
+    let json_diag = diagnostics
+        .iter()
+        .find(|item| item["source"] == "myjson")
+        .unwrap();
+    assert_eq!(json_diag["code"], "MYJSON_X1");
+    assert_eq!(json_diag["severity"], "error");
+    assert_eq!(json_diag["message"], "bad thing");
+    assert_eq!(json_diag["location"]["artifact"], "src/a.py");
+    assert_eq!(json_diag["location"]["range"]["start"]["line"], 3);
+    assert_eq!(json_diag["location"]["range"]["start"]["column"], 4);
+    assert_eq!(json_diag["location"]["range"]["end"]["column"], 9);
+    assert_eq!(json_diag["notes"][0], "fix it");
+    let regex_diag = diagnostics
+        .iter()
+        .find(|item| item["source"] == "myregex")
+        .unwrap();
+    assert_eq!(regex_diag["code"], "RX_RX001");
+    assert_eq!(regex_diag["severity"], "warning");
+    assert_eq!(regex_diag["message"], "careful [-Wcareful]");
+    assert_eq!(regex_diag["location"]["artifact"], "src/b.c");
+    assert_eq!(regex_diag["location"]["range"]["start"]["line"], 5);
+    assert_eq!(regex_diag["location"]["range"]["start"]["column"], 2);
+
+    let bad_config = dir.write(
+        "bad-config.json",
+        &json!({
+            "checks": {
+                "bad": {"preset": "custom", "command": ["sh", "-c", "true"]}
+            }
+        })
+        .to_string(),
+    );
+    let output = run_strs_in(
+        dir.path(),
+        &["run", "--all-checks", "--config", &path_str(&bad_config)],
+    );
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("adapter"));
+}

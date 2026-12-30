@@ -738,16 +738,15 @@ fn migrate_command_migrates_documents() {
 #[test]
 fn fix_command_applies_edits() {
     let dir = TempDir::new("fix");
-    let diagnostics = dir.write(
-        "diagnostics.json",
-        r#"{"diagnostics":[{"code":"ACME_FIX","severity":"error","message":"m","source":"acme","fix":{"applicability":"safe","edits":[{"location":{"artifact":"PLACEHOLDER","range":{"start":{"offset":0},"end":{"offset":5}}},"replacement":"goodbye"}]}}]}"#,
-    );
     let artifact = dir.write("a.txt", "hello world");
     let artifact_key = path_str(&artifact);
-    let diagnostics_text = fs::read_to_string(&diagnostics)
-        .expect("read diagnostics")
-        .replace("PLACEHOLDER", &artifact_key);
-    fs::write(&diagnostics, diagnostics_text).expect("write diagnostics");
+    let diagnostics = dir.join("diagnostics.json");
+    fs::write(
+        &diagnostics,
+        json!({"diagnostics":[{"code":"ACME_FIX","severity":"error","message":"m","source":"acme","fix":{"applicability":"safe","edits":[{"location":{"artifact": artifact_key,"range":{"start":{"offset":0},"end":{"offset":5}}},"replacement":"goodbye"}]}}]})
+            .to_string(),
+    )
+    .expect("write diagnostics");
     let diagnostics_key = path_str(&diagnostics);
 
     let output = run_strs(&["fix", &diagnostics_key, &artifact_key]);

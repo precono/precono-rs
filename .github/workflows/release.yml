@@ -32,6 +32,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -73,6 +75,10 @@ jobs:
                "dist/${name}/"
           fi
           tar -czf "dist/${name}.tar.gz" -C dist "${name}"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: binaries-${{ matrix.target }}

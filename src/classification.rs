@@ -250,6 +250,168 @@ pub fn redact_message(message: &Value, max: Classification) -> Value {
     Value::Object(redacted)
 }
 
+/// How a boundary handles a message above the sink's clearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RedactionMode {
+    Redact,
+    Drop,
+}
+
+impl RedactionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RedactionMode::Redact => "redact",
+            RedactionMode::Drop => "drop",
+        }
+    }
+}
+
+impl FromStr for RedactionMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "redact" => Ok(RedactionMode::Redact),
+            "drop" => Ok(RedactionMode::Drop),
+            other => Err(format!(
+                "unknown redaction mode: {other} (expected `redact` or `drop`)"
+            )),
+        }
+    }
+}
+
+/// Compute the most restrictive classification in scope for a message:
+/// the message's own `classification`, matching profile channel declarations,
+/// and matching profile extension declarations for `metadata`/`attributes`.
+pub fn effective_classification(message: &Value, profiles: &[Value]) -> Option<Classification> {
+    let object = message.as_object()?;
+    let mut labels = Vec::new();
+    if let Some(label) = object
+        .get("classification")
+        .and_then(Value::as_str)
+        .and_then(|raw| raw.parse::<Classification>().ok())
+    {
+        labels.push(label);
+    }
+    let channel_name = object
+        .get("channel")
+        .and_then(Value::as_str)
+        .or_else(|| object.get("name").and_then(Value::as_str));
+    for profile in profiles {
+        if let Some(channels) = profile.get("channels").and_then(Value::as_array) {
+            if let Some(name) = channel_name {
+                for channel in channels {
+                    if channel.get("name").and_then(Value::as_str) == Some(name) {
+                        if let Some(label) = channel
+                            .get("classification")
+                            .and_then(Value::as_str)
+                            .and_then(|raw| raw.parse::<Classification>().ok())
+                        {
+                            labels.push(label);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(extensions) = profile.get("extensions").and_then(Value::as_object) {
+            for field in ["metadata", "attributes"] {
+                let Some(values) = object.get(field).and_then(Value::as_object) else {
+                    continue;
+                };
+                for (key, declaration) in extensions {
+                    if values.contains_key(key) {
+                        if let Some(label) = declaration
+                            .get("classification")
+                            .and_then(Value::as_str)
+                            .and_then(|raw| raw.parse::<Classification>().ok())
+                        {
+                            labels.push(label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    resolve_classification(&labels)
+}
+
+fn redact_valid_field(field: &str, value: &Value) -> Value {
+    match field {
+        "notes" => match value {
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|_| Value::String(REDACTED.to_string()))
+                    .collect(),
+            ),
+            _ => Value::String(REDACTED.to_string()),
+        },
+        "metadata" | "attributes" => match value {
+            Value::Object(map) => Value::Object(
+                map.keys()
+                    .map(|key| (key.clone(), Value::String(REDACTED.to_string())))
+                    .collect(),
+            ),
+            _ => Value::String(REDACTED.to_string()),
+        },
+        _ => Value::String(REDACTED.to_string()),
+    }
+}
+
+/// Schema-preserving counterpart to [`redact_message`]: replaces content
+/// fields with the redaction marker while keeping field shapes valid for
+/// projection and re-parsing.
+pub fn redact_content_fields(message: &Value) -> Value {
+    let Some(object) = message.as_object() else {
+        return message.clone();
+    };
+    let mut redacted = object.clone();
+    for field in CONTENT_FIELDS {
+        if let Some(value) = redacted.get(field).cloned() {
+            redacted.insert(field.to_string(), redact_valid_field(field, &value));
+        }
+    }
+    Value::Object(redacted)
+}
+
+/// Apply a classification boundary to a message value (or a `Diagnostics`
+/// payload, whose individual diagnostics are filtered/redacted separately).
+///
+/// Returns `None` when the value is dropped by the boundary.
+pub fn apply_classification_boundary_value(
+    value: &Value,
+    profiles: &[Value],
+    max: Classification,
+    mode: RedactionMode,
+) -> Option<Value> {
+    if let Some(object) = value.as_object() {
+        if let Some(items) = object.get("diagnostics").and_then(Value::as_array) {
+            let mut kept = Vec::new();
+            for item in items {
+                if let Some(processed) =
+                    apply_classification_boundary_value(item, profiles, max, mode)
+                {
+                    kept.push(processed);
+                }
+            }
+            if kept.is_empty() && !items.is_empty() {
+                return None;
+            }
+            let mut payload = object.clone();
+            payload.insert("diagnostics".to_string(), Value::Array(kept));
+            return Some(Value::Object(payload));
+        }
+    }
+    let classification = effective_classification(value, profiles);
+    if classification.is_none_or(|label| max.allows(label)) {
+        return Some(value.clone());
+    }
+    match mode {
+        RedactionMode::Drop => None,
+        RedactionMode::Redact => Some(redact_content_fields(value)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +551,62 @@ mod tests {
             redact_message(&unlabelled, Classification::Public),
             unlabelled
         );
+    }
+
+    #[test]
+    fn effective_classification_and_valid_boundary_redaction() {
+        let profiles = vec![json!({
+            "profile": "acme",
+            "source": "acme",
+            "schema_version": "0.3.0",
+            "code_prefixes": ["ACME_"],
+            "channels": [
+                {"name": "acme.internal", "level": "info", "source": "acme", "classification": "private"}
+            ],
+            "extensions": {
+                "acme.secret_note": {"type": "string", "description": "secret", "classification": "secret"}
+            }
+        })];
+        let event = json!({
+            "timestamp": "2026-12-30T00:00:00Z",
+            "channel": "acme.internal",
+            "level": "info",
+            "message": "private text"
+        });
+        assert_eq!(
+            effective_classification(&event, &profiles),
+            Some(Classification::Private)
+        );
+        let diagnostic = json!({
+            "code": "ACME_LEAK",
+            "severity": "error",
+            "message": "visible",
+            "source": "acme",
+            "metadata": {"acme.secret_note": "hidden"},
+            "notes": ["note"],
+            "classification": "public"
+        });
+        assert_eq!(
+            effective_classification(&diagnostic, &profiles),
+            Some(Classification::Secret)
+        );
+        let redacted = apply_classification_boundary_value(
+            &diagnostic,
+            &profiles,
+            Classification::Internal,
+            RedactionMode::Redact,
+        )
+        .unwrap();
+        assert_eq!(redacted["message"], "[redacted]");
+        assert_eq!(redacted["metadata"]["acme.secret_note"], "[redacted]");
+        assert_eq!(redacted["notes"][0], "[redacted]");
+        assert!(crate::validate("diagnostic", &redacted).is_empty());
+        assert!(apply_classification_boundary_value(
+            &diagnostic,
+            &profiles,
+            Classification::Internal,
+            RedactionMode::Drop,
+        )
+        .is_none());
     }
 }

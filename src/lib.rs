@@ -40,10 +40,12 @@ pub mod canonical;
 pub mod channel;
 pub mod ci_outputs;
 pub mod classification;
+pub mod config;
 pub mod datetime;
 pub mod derived;
 pub mod diagnostic;
 pub mod diagnostics;
+pub mod diff;
 pub mod error;
 pub mod federation;
 pub mod fix;
@@ -61,6 +63,8 @@ pub mod provenance;
 pub mod range;
 pub mod registry;
 pub mod related_diagnostic;
+pub mod report;
+pub mod runner;
 pub mod sarif;
 pub mod schema;
 pub mod severity;
@@ -68,18 +72,25 @@ pub mod sha256;
 pub mod status;
 pub mod stream;
 pub mod stream_envelope;
+pub mod workspace;
 
 pub use agent::to_agent_context;
 pub use canonical::canonical_json;
 pub use channel::Channel;
 pub use ci_outputs::{to_checkstyle, to_codeclimate, to_github_annotations, to_junit};
+pub use classification::{
+    apply_classification_boundary_value, effective_classification, redact_content_fields,
+    resolve_classification, RedactionMode,
+};
 pub use classification::{Applicability, Classification};
+pub use config::{CheckConfig, ProjectConfig, DEFAULT_CONFIG_RELATIVE};
 pub use derived::{
     attestation, content_key, escalate_multiplicity, filter_by_artifacts, profile_digest, Baseline,
     BaselineDiff,
 };
 pub use diagnostic::Diagnostic;
 pub use diagnostics::Diagnostics;
+pub use diff::unified_diff;
 pub use error::{ValidationError, ValidationErrors};
 pub use federation::{negotiate_schema, profile_trust, ProfileTrust};
 pub use fix::{Fix, FixEdit};
@@ -99,6 +110,11 @@ pub use provenance::{InputDigest, Provenance, ProvenanceTool};
 pub use range::Range;
 pub use registry::{describe_profile, Registry};
 pub use related_diagnostic::RelatedDiagnostic;
+pub use report::{render_report, ReportFormat};
+pub use runner::{
+    parse_github_annotations, parse_preset_output, run_check, run_command, CheckRun,
+    CommandCapture, OutputStream, RunLimits,
+};
 pub use sarif::from_sarif;
 pub use schema::{embedded_schema_source, SchemaSet, EMBEDDED_SCHEMA_TARGETS};
 pub use severity::Severity;

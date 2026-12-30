@@ -108,8 +108,28 @@ jobs:
           path: dist/*.mcpb
           if-no-files-found: error
 
+  packages:
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+      - name: Generate Homebrew formula and Scoop manifest
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          python3 scripts/generate-package-metadata.py "$version" dist dist/packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: dist/packages/*
+          if-no-files-found: error
+
   github-release:
-    needs: [publish, binaries, docker, mcpb]
+    needs: [publish, binaries, docker, mcpb, packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -124,6 +144,10 @@ jobs:
         with:
           name: mcpb
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist/packages
       - name: Create GitHub release and attach binaries
         env:
           GH_TOKEN: ${{ github.token }}
@@ -133,7 +157,29 @@ jobs:
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes
           fi
-          gh release upload "$tag" dist/*.tar.gz dist/*.mcpb --clobber
+          gh release upload "$tag" dist/*.tar.gz dist/*.mcpb \
+            dist/packages/precono.rb dist/packages/scoop-precono.json --clobber
+
+  publish-packages:
+    needs: [github-release, packages]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: dist/packages
+      - name: Publish Homebrew formula and Scoop manifest when configured
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          SCOOP_BUCKET_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          scripts/publish-package-metadata.sh "$version" \
+            dist/packages/precono.rb dist/packages/scoop-precono.json
 
   docker:
     needs: publish

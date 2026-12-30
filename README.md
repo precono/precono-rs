@@ -42,6 +42,9 @@ The name comes from Latin *praeco* — herald.
 | `Dockerfile.mcp` | OCI image for `precono-mcp` (`io.modelcontextprotocol.server.name` labelled). |
 | `mcpb/` | MCPB manifest and cross-platform Node launcher for the universal `precono-mcp` bundle. |
 | `scripts/build-mcpb.sh` | Builds `precono-mcp-<version>.mcpb` from the five release archives. |
+| `scripts/generate-package-metadata.py` | Builds the Homebrew formula and Scoop manifest from release archives. |
+| `scripts/action-run.sh` | Composite GitHub Action helper for validate and collect modes. |
+| `src/config.rs`, `src/runner.rs`, `src/report.rs`, `src/workspace.rs`, `src/diff.rs` | Workflow primitives: project config, tool presets/ingestion, report projections, workspace safety/atomic writes and unified diff previews. |
 | `server.json` | MCP Registry server manifest (MCPB package). |
 | `precono-schema/` | Submodule: `precono/precono-schema` (JSON Schema, enums, dictionary, profiles). |
 | `testsuite/` | Submodule: `precono/precono-testsuite` (shared conformance vectors). |
@@ -213,11 +216,14 @@ for bare message streams.
 ```text
 precono validate [--profile FILE]... [--registry FILE]... [--strict] FILE...
 precono canonicalize FILE
-precono collect --merge [--profile FILE]... [--registry FILE]... [--strict] [--output FILE] FILE...
+precono collect [--merge] [--from sarif|github-annotations] [options] FILE...
+precono run [--preset NAME | --check NAME | --all-checks] [options]
+precono report --format FORMAT [options] FILE...
+precono profile validate|digest|trust ...
 precono schema [NAME]
 precono version
 precono migrate FILE
-precono fix [--unsafe] [--in-place] DIAGNOSTICS_FILE ARTIFACT_FILE...
+precono fix [--unsafe] [--in-place|--diff] [--verify CHECK] DIAGNOSTICS_FILE ARTIFACT_FILE...
 ```
 
 - `validate` detects the document type by the canonical dispatch rule, in
@@ -231,7 +237,30 @@ precono fix [--unsafe] [--in-place] DIAGNOSTICS_FILE ARTIFACT_FILE...
 - `canonicalize` prints the RFC 8785 canonical JSON of one file.
 - `collect --merge` reads JSON or JSONL inputs (bare messages, Diagnostics
   payloads or stream envelopes) and writes one `Diagnostics` payload with all
-  Diagnostic messages in input order (to `--output FILE` or stdout).
+  Diagnostic messages in input order (to `--output FILE` or stdout). With
+  `--from sarif` it reads SARIF 2.1.0 logs using the shared `from_sarif`
+  contract; with `--from github-annotations` it normalizes GitHub workflow
+  command annotations (`::error`/`::warning`/`::notice`).
+- `run` executes an existing tool without a shell and normalizes its output to
+  one `Diagnostics` payload (or `--output FILE`), preserving the tool exit
+  status when parsing succeeds (usage/parse/I/O failures exit `2`). Presets:
+  `cargo-json`, `clippy`, `sarif`, `gcc`, `clang`, `eslint`, `ruff`, `mypy`,
+  `pyright`, `go-vet`. The `gcc` and `clang` presets accept structured JSON
+  diagnostics as well as plain compiler stderr lines (with notes attached and
+  `-W...` options normalized to codes); absolute artifact paths inside a
+  check's working directory are made relative so outputs and baselines are
+  stable across machines. Example:
+  `precono run --preset cargo-json -- cargo check --message-format=json`.
+  Configured named checks load from `.precono/config.json` (`--check NAME`,
+  repeatable, or `--all-checks`); commands are argv arrays never shell strings.
+- `report --format FORMAT` reads Precono JSON/JSONL (or `-` for stdin) and
+  renders `text`, `agent` (`--budget N`), `github-annotations`, `junit`,
+  `checkstyle`, `codeclimate`, `sarif`, `otlp-json` or `otlp-proto` (via
+  `--output FILE` or stdout).
+- `profile validate|digest|trust` validates profile fragments against the
+  profile schema and namespace lint, prints the canonical profile digest, and
+  evaluates signed-profile trust against `--trusted-keys FILE` and optional
+  `--revoked-keyids FILE` (`--json` for machine-readable output).
 - `schema` lists the embedded schema targets (diagnostic, location, channel,
   log_event, diagnostics, profile, dictionary, provenance, stream_envelope,
   policy, enums, dictionary_data, manifest); `schema NAME` prints one embedded
@@ -243,7 +272,35 @@ precono fix [--unsafe] [--in-place] DIAGNOSTICS_FILE ARTIFACT_FILE...
 - `fix` applies safe machine-applicable `fix.edits` from a Diagnostics payload
   (or array of diagnostics) to the given artifact files, prints the canonical
   JSON result (`sources`, `applied`, `skipped`), and with `--in-place` rewrites
-  changed files; `--unsafe` also applies unsafe fixes.
+  changed files; `--unsafe` also applies unsafe fixes. `--diff` prints a
+  unified diff preview without writing; `--in-place --verify CHECK` reruns a
+  configured check and adds a `verification` report (`resolved`, `remaining`,
+  `new`, keys), exiting `1` when remaining diagnostics match pre-fix keys.
+
+`collect` and `report` share baseline/delta options: `--baseline FILE`
+(emit only new diagnostics by default; `--include-unchanged` keeps all),
+`--update-baseline FILE`, `--diff-out FILE`, `--changed-files FILE` and
+`--diff-base REF` (`git diff --name-only REF...HEAD`). They also accept
+`--max-classification LEVEL` and `--redaction-mode redact|drop` to enforce the
+classification boundary before output; with configured profiles, effective
+classification also considers profile channel and extension declarations.
+
+Example `.precono/config.json` (shared by `precono run`, `precono fix
+--verify`, the MCP server and the GitHub Action):
+
+```json
+{
+  "config_version": 1,
+  "baseline": ".precono/baseline.json",
+  "checks": {
+    "lint": {
+      "preset": "eslint",
+      "command": ["npx", "eslint", "--format", "json", "."],
+      "description": "Lint JavaScript"
+    }
+  }
+}
+```
 
 Wave-3 helpers: `negotiate_schema`, `profile_trust` (federation),
 `apply_fixes`, `to_agent_context`, `migrate`, `to_github_annotations`,
@@ -281,9 +338,16 @@ and routes messages to sinks.
   `preconod: explain: <label> drop reason=<reason>` or
   `preconod: explain: <label> emit reason=<reason> sinks=<s1,s2|- > severity=<severity|->`.
 - `--metrics-json FILE` — write a final JSON summary
-  (`received`, `emitted`, `dropped`, `by_reason`, `input_errors`, `sink_errors`).
-- `--sink URI` (repeatable) — `text://`, `jsonl://`, `sarif://`, `otlp://`
-  with target `stdout`, `stderr` or a file path, or
+  (`received`, `emitted`, `dropped`, `by_reason`, `input_errors`, `sink_errors`,
+  `redacted`, `classification_dropped`).
+- `--max-classification LEVEL`, `--redaction-mode redact|drop` and
+  `--sink-clearance URI=LEVEL` (repeatable) — enforce the classification
+  boundary: labels above a sink's clearance are redacted (schema-valid content
+  fields become `[redacted]`) or dropped for that sink; effective
+  classification also comes from profile channel/extension declarations.
+- `--sink URI` (repeatable) — `text://`, `jsonl://`, `sarif://`, `otlp://`,
+  `agent://`, `github-annotations://`, `junit://`, `checkstyle://` or
+  `codeclimate://` with target `stdout`, `stderr` or a file path, or
   `otlp-http://HOST:PORT[/path]` (default path `/v1/logs`), which POSTs OTLP
   JSON logs over HTTP/1.1 (`Content-Type: application/json`), or
   `otlp-proto://HOST:PORT[/path]`, which POSTs the same OTLP logs encoded as a
@@ -328,11 +392,20 @@ and routes messages to sinks.
   unsupported requested versions return JSON-RPC error `-32022`.
 - **Legacy clients**: `initialize` (protocol versions 2024-11-05 through
   2025-11-25), `notifications/initialized` and `ping`.
-- **Tools** (deterministic order, JSON Schema 2020-12
-  input/output schemas, read-only annotations):
+- **Tools** (deterministic order, JSON Schema 2020-12 input/output schemas,
+  read-only annotations except the write-gated apply tool):
   `precono_validate`, `precono_canonicalize`, `precono_migrate`,
   `precono_fix`, `precono_agent_context`, `precono_negotiate_schema`,
-  `precono_profile_trust`, `precono_ci_format`, `precono_schema`.
+  `precono_profile_trust`, `precono_ci_format`, `precono_schema`, plus
+  workspace-aware tools backed by `.precono/config.json`:
+  `precono_list_checks`, `precono_collect`, `precono_context` (optional
+  baseline filtering and token budget), `precono_preview_fix`,
+  `precono_apply_fix` (dry-run by default; writes require the server
+  `--allow-write` flag; only `safe` fixes; workspace-confined), and
+  `precono_verify` (resolved/remaining/new diagnostics using content keys).
+- **Workspace flags**: `--workspace DIR`, `--config FILE`, `--allow-write`,
+  `--timeout SECONDS` (default 120), `--max-output-bytes N` (default 8 MiB),
+  `--profile`/`--registry`, `--max-classification`, `--redaction-mode`.
 - **Resources**: `precono://schema/0.3/<target>` for every embedded schema,
   vocabulary and manifest document (`resources/list`, `resources/read`,
   `resources/templates/list`).
@@ -395,10 +468,20 @@ cargo clippy --all-targets -- -D warnings
   MCP Registry entry `io.github.precono/precono-mcp` (`server.json`) is
   published from it by `.github/workflows/mcp-registry.yml` after each
   release.
+- **Homebrew / Scoop** — every GitHub release attaches `precono.rb` and
+  `scoop-precono.json` generated from the release archives; when
+  `HOMEBREW_TAP_TOKEN`/`SCOOP_BUCKET_TOKEN` secrets are configured the Release
+  workflow updates the `precono/homebrew-tap` formula and
+  `precono/scoop-bucket` manifest, otherwise the package metadata is skipped
+  without failing the release.
 - **GitHub Actions** — composite action in this repository (`action.yml`):
-  `uses: precono/precono-rs@<tag>` with `files:` (space-separated files to
-  validate) and optional `args:`; it downloads the matching release archive
-  and runs `precono validate`.
+  `uses: precono/precono-rs@<tag>` with `mode: collect` runs configured checks
+  or ingests `from` artifacts (`sarif`/`github-annotations`), writes
+  `precono.json`, GitHub annotations, a job summary, `precono.sarif`, optional
+  baseline diff and safe-fix preview artifacts, and can upload the artifact or
+  SARIF to code scanning. `mode: validate` (default) keeps the original
+  `files:`/`args:` interface. See also `scripts/test-action.sh` and
+  `scripts/test-package-metadata.sh`.
 - **pre-commit** — `.pre-commit-hooks.yaml` exposes the `precono-validate`
   hook (`precono validate` on changed JSON files).
 

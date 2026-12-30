@@ -114,6 +114,26 @@ pub enum SinkFormat {
     OtlpHttp,
     /// OTLP/HTTP with a protobuf `ExportLogsServiceRequest` body.
     OtlpProto,
+    Agent,
+    GithubAnnotations,
+    Junit,
+    Checkstyle,
+    Codeclimate,
+}
+
+fn sink_format_for_scheme(scheme: &str) -> Option<SinkFormat> {
+    match scheme {
+        "text" => Some(SinkFormat::Text),
+        "jsonl" => Some(SinkFormat::Jsonl),
+        "sarif" => Some(SinkFormat::Sarif),
+        "otlp" => Some(SinkFormat::Otlp),
+        "agent" => Some(SinkFormat::Agent),
+        "github-annotations" => Some(SinkFormat::GithubAnnotations),
+        "junit" => Some(SinkFormat::Junit),
+        "checkstyle" => Some(SinkFormat::Checkstyle),
+        "codeclimate" => Some(SinkFormat::Codeclimate),
+        _ => None,
+    }
 }
 
 /// Where a sink writes.
@@ -197,12 +217,8 @@ pub fn parse_sink(uri: &str) -> Result<SinkSpec, String> {
         "otlp-proto" => return parse_http_sink(uri, rest, SinkFormat::OtlpProto),
         _ => {}
     }
-    let format = match scheme {
-        "text" => SinkFormat::Text,
-        "jsonl" => SinkFormat::Jsonl,
-        "sarif" => SinkFormat::Sarif,
-        "otlp" => SinkFormat::Otlp,
-        other => return Err(format!("unknown sink scheme: {other}")),
+    let Some(format) = sink_format_for_scheme(scheme) else {
+        return Err(format!("unknown sink scheme: {scheme}"));
     };
     let target = match rest {
         "stdout" => SinkTarget::Stdout,
@@ -225,12 +241,8 @@ pub fn parse_route_sink(uri: &str) -> Result<SinkSpec, String> {
         if scheme == "otlp-http" || scheme == "otlp-proto" {
             return Err(format!("{scheme} sink URI requires HOST:PORT: {uri}"));
         }
-        let format = match scheme {
-            "text" => SinkFormat::Text,
-            "jsonl" => SinkFormat::Jsonl,
-            "sarif" => SinkFormat::Sarif,
-            "otlp" => SinkFormat::Otlp,
-            other => return Err(format!("unknown sink scheme: {other}")),
+        let Some(format) = sink_format_for_scheme(scheme) else {
+            return Err(format!("unknown sink scheme: {scheme}"));
         };
         return Ok(SinkSpec {
             format,

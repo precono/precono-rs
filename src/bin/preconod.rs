@@ -21,8 +21,10 @@ use cli_support::{
 };
 use precono::datetime::now_utc_rfc3339;
 use precono::{
-    canonical_json, content_key, evaluate_policy, otlp_protobuf, parse_policy, to_otlp, to_sarif,
-    validate_with_registry_strict, Diagnostic, Diagnostics, Message, Policy, Severity,
+    apply_classification_boundary_value, canonical_json, content_key, evaluate_policy,
+    otlp_protobuf, parse_policy, to_agent_context, to_checkstyle, to_codeclimate,
+    to_github_annotations, to_junit, to_otlp, to_sarif, validate_with_registry_strict,
+    Classification, Diagnostic, Diagnostics, Message, Policy, RedactionMode, Severity,
     StreamEnvelope, ValidationError,
 };
 use serde_json::Value;
@@ -51,11 +53,18 @@ Options:
                      Write a final JSON metrics summary to FILE
   --strict-errors    Exit 1 when registry validation reports violations
   --dedupe           Drop repeated diagnostics/log events and report counts
-  --sink URI         Output sink: text://, jsonl://, sarif:// or otlp:// with
-                     target stdout, stderr or a file path, otlp-http://HOST:PORT
-                     [/path] (OTLP/HTTP JSON, default /v1/logs) or
-                     otlp-proto://HOST:PORT[/path] (OTLP/HTTP protobuf)
-                     (repeatable; default text://stdout)
+  --max-classification LEVEL
+                     Boundary clearance for sinks without a per-sink override
+  --redaction-mode MODE
+                     redact (default) or drop content above a sink clearance
+  --sink-clearance URI=LEVEL
+                     Set a per-sink maximum classification (repeatable)
+  --sink URI         Output sink: text://, jsonl://, sarif://, otlp://,
+                     agent://, github-annotations://, junit://, checkstyle://
+                     or codeclimate:// with target stdout, stderr or a file path,
+                     otlp-http://HOST:PORT[/path] (OTLP/HTTP JSON, default
+                     /v1/logs) or otlp-proto://HOST:PORT[/path] (OTLP/HTTP
+                     protobuf) (repeatable; default text://stdout)
   -h, --help         Show this help
 "
     .to_string()
@@ -73,6 +82,9 @@ struct Options {
     explain: bool,
     metrics_path: Option<String>,
     sinks: Vec<SinkSpec>,
+    max_classification: Option<Classification>,
+    redaction_mode: RedactionMode,
+    sink_clearances: BTreeMap<String, Classification>,
 }
 
 fn take_value(args: &[String], index: &mut usize, name: &str) -> Result<String, (i32, String)> {
@@ -95,6 +107,9 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, (i32, String)> {
         explain: false,
         metrics_path: None,
         sinks: Vec::new(),
+        max_classification: None,
+        redaction_mode: RedactionMode::Redact,
+        sink_clearances: BTreeMap::new(),
     };
     let mut index = 0;
     while index < args.len() {
@@ -123,6 +138,33 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, (i32, String)> {
             "--dedupe" => options.dedupe = true,
             "--dry-run" => options.dry_run = true,
             "--explain" => options.explain = true,
+            "--max-classification" => {
+                let value = take_value(args, &mut index, "--max-classification")?;
+                options.max_classification = Some(
+                    value
+                        .parse::<Classification>()
+                        .map_err(|message| (EXIT_USAGE, format!("preconod: {message}")))?,
+                );
+            }
+            "--redaction-mode" => {
+                let value = take_value(args, &mut index, "--redaction-mode")?;
+                options.redaction_mode = value
+                    .parse::<RedactionMode>()
+                    .map_err(|message| (EXIT_USAGE, format!("preconod: {message}")))?;
+            }
+            "--sink-clearance" => {
+                let value = take_value(args, &mut index, "--sink-clearance")?;
+                let Some((uri, level)) = value.split_once('=') else {
+                    return Err((
+                        EXIT_USAGE,
+                        "preconod: --sink-clearance requires URI=LEVEL".to_string(),
+                    ));
+                };
+                let level = level
+                    .parse::<Classification>()
+                    .map_err(|message| (EXIT_USAGE, format!("preconod: {message}")))?;
+                options.sink_clearances.insert(uri.to_string(), level);
+            }
             "--metrics-json" => {
                 options.metrics_path = Some(take_value(args, &mut index, "--metrics-json")?)
             }
@@ -223,7 +265,15 @@ impl SinkState {
                 self.text.push_str(&canonical_json(&message.to_value()));
                 self.text.push('\n');
             }
-            SinkFormat::Sarif | SinkFormat::Otlp | SinkFormat::OtlpHttp | SinkFormat::OtlpProto => {
+            SinkFormat::Sarif
+            | SinkFormat::Otlp
+            | SinkFormat::OtlpHttp
+            | SinkFormat::OtlpProto
+            | SinkFormat::Agent
+            | SinkFormat::GithubAnnotations
+            | SinkFormat::Junit
+            | SinkFormat::Checkstyle
+            | SinkFormat::Codeclimate => {
                 self.diagnostics.extend(message_diagnostics(message));
             }
         }
@@ -256,6 +306,26 @@ impl SinkState {
                 let payload = diagnostics_payload(&self.diagnostics);
                 let body = otlp_protobuf(&payload);
                 self.write_target(&body, true);
+            }
+            SinkFormat::Agent
+            | SinkFormat::GithubAnnotations
+            | SinkFormat::Junit
+            | SinkFormat::Checkstyle
+            | SinkFormat::Codeclimate => {
+                let values: Vec<Value> = self
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.to_value())
+                    .collect();
+                let text = match self.spec.format {
+                    SinkFormat::Agent => to_agent_context(&values, None),
+                    SinkFormat::GithubAnnotations => to_github_annotations(&values),
+                    SinkFormat::Junit => to_junit(&values),
+                    SinkFormat::Checkstyle => to_checkstyle(&values),
+                    SinkFormat::Codeclimate => to_codeclimate(&values),
+                    _ => unreachable!("handled sink format"),
+                };
+                self.write_target(text.as_bytes(), true);
             }
         }
     }
@@ -360,6 +430,12 @@ fn dedupe_key(message: &Message) -> Option<String> {
     }
 }
 
+enum BoundaryOutcome {
+    Unchanged,
+    Redacted(Box<Message>),
+    Dropped,
+}
+
 struct Aggregator {
     profiles: Vec<Value>,
     strict_errors: bool,
@@ -380,6 +456,11 @@ struct Aggregator {
     input_errors: u64,
     dry_run: bool,
     explain: bool,
+    max_classification: Option<Classification>,
+    redaction_mode: RedactionMode,
+    sink_clearances: BTreeMap<String, Classification>,
+    classification_redacted: u64,
+    classification_dropped: u64,
 }
 
 impl Aggregator {
@@ -568,6 +649,58 @@ impl Aggregator {
             }
         }
         self.kept += 1;
+        let boundary_active = self.max_classification.is_some() || !self.sink_clearances.is_empty();
+        if boundary_active {
+            let mut outcomes: Vec<(bool, usize, BoundaryOutcome)> = Vec::new();
+            if let Some(uris) = &routed_sinks {
+                for (index, (uri, sink)) in self.policy_sinks.iter().enumerate() {
+                    if uris.iter().any(|wanted| wanted == uri) {
+                        let clearance = self.sink_clearance(uri, &sink.spec.uri);
+                        let outcome = self.boundary_outcome(&message, clearance);
+                        outcomes.push((true, index, outcome));
+                    }
+                }
+            } else {
+                for (index, sink) in self.sinks.iter().enumerate() {
+                    let clearance = self.sink_clearance(&sink.spec.uri, &sink.spec.uri);
+                    let outcome = self.boundary_outcome(&message, clearance);
+                    outcomes.push((false, index, outcome));
+                }
+            }
+            if self.dry_run {
+                for (_, _, outcome) in outcomes {
+                    match outcome {
+                        BoundaryOutcome::Unchanged => {}
+                        BoundaryOutcome::Redacted(_) => self.classification_redacted += 1,
+                        BoundaryOutcome::Dropped => self.classification_dropped += 1,
+                    }
+                }
+                return;
+            }
+            for (policy, index, outcome) in outcomes {
+                match outcome {
+                    BoundaryOutcome::Unchanged => {
+                        if policy {
+                            self.policy_sinks[index].1.emit(&message);
+                        } else {
+                            self.sinks[index].emit(&message);
+                        }
+                    }
+                    BoundaryOutcome::Redacted(redacted) => {
+                        self.classification_redacted += 1;
+                        if policy {
+                            self.policy_sinks[index].1.emit(&redacted);
+                        } else {
+                            self.sinks[index].emit(&redacted);
+                        }
+                    }
+                    BoundaryOutcome::Dropped => {
+                        self.classification_dropped += 1;
+                    }
+                }
+            }
+            return;
+        }
         if self.dry_run {
             return;
         }
@@ -581,6 +714,38 @@ impl Aggregator {
             for sink in &mut self.sinks {
                 sink.emit(&message);
             }
+        }
+    }
+
+    fn sink_clearance(&self, raw_uri: &str, spec_uri: &str) -> Option<Classification> {
+        self.sink_clearances
+            .get(raw_uri)
+            .or_else(|| self.sink_clearances.get(spec_uri))
+            .copied()
+            .or(self.max_classification)
+    }
+
+    fn boundary_outcome(
+        &self,
+        message: &Message,
+        clearance: Option<Classification>,
+    ) -> BoundaryOutcome {
+        let Some(max) = clearance else {
+            return BoundaryOutcome::Unchanged;
+        };
+        let original = message.to_value();
+        match apply_classification_boundary_value(
+            &original,
+            &self.profiles,
+            max,
+            self.redaction_mode,
+        ) {
+            None => BoundaryOutcome::Dropped,
+            Some(value) if value == original => BoundaryOutcome::Unchanged,
+            Some(value) => match Message::from_value(&value) {
+                Ok(redacted) => BoundaryOutcome::Redacted(Box::new(redacted)),
+                Err(_) => BoundaryOutcome::Dropped,
+            },
         }
     }
 
@@ -621,6 +786,15 @@ impl Aggregator {
         }
     }
 
+    fn report_classification(&self) {
+        if self.max_classification.is_some() || !self.sink_clearances.is_empty() {
+            eprintln!(
+                "preconod: classification: {} redacted, {} dropped",
+                self.classification_redacted, self.classification_dropped
+            );
+        }
+    }
+
     fn metrics_value(&self) -> Value {
         let sink_errors = self
             .sinks
@@ -634,7 +808,9 @@ impl Aggregator {
             "dropped": self.policy_dropped + self.dropped,
             "by_reason": self.policy_reasons,
             "input_errors": self.input_errors,
-            "sink_errors": sink_errors
+            "sink_errors": sink_errors,
+            "redacted": self.classification_redacted,
+            "classification_dropped": self.classification_dropped
         })
     }
 
@@ -812,6 +988,11 @@ fn run(args: &[String]) -> i32 {
         input_errors,
         dry_run: options.dry_run,
         explain: options.explain,
+        max_classification: options.max_classification,
+        redaction_mode: options.redaction_mode,
+        sink_clearances: options.sink_clearances,
+        classification_redacted: 0,
+        classification_dropped: 0,
     };
 
     if let Some(socket) = &options.listen {
@@ -844,6 +1025,7 @@ fn run(args: &[String]) -> i32 {
     aggregator.flush();
     aggregator.report_dedupe();
     aggregator.report_policy();
+    aggregator.report_classification();
     if let Some(path) = &options.metrics_path {
         if let Err(message) = aggregator.write_metrics(path) {
             eprintln!("preconod: {message}");
@@ -884,6 +1066,7 @@ fn run_listen(aggregator: &mut Aggregator, socket: &str) -> i32 {
                 aggregator.flush();
                 aggregator.report_dedupe();
                 aggregator.report_policy();
+                aggregator.report_classification();
             }
             Err(error) => {
                 eprintln!("preconod: accept failed on {socket}: {error}");

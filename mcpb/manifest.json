@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "precono-mcp",
   "display_name": "Precono",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Schema-grounded diagnostics and logging tools for AI agents.",
   "long_description": "Precono is a schema-grounded diagnostics and logging-channel contract. This bundle runs the `precono-mcp` stdio server (MCP 2026-07-28 and legacy clients) with prebuilt binaries for macOS, Linux and Windows.",
   "author": {
@@ -32,6 +32,10 @@
       "description": "Render deterministic, optionally token-budgeted text for a list of Precono diagnostics."
     },
     {
+      "name": "precono_apply_fix",
+      "description": "Apply safe fix edits inside the workspace (dry-run by default; writes require the server --allow-write flag and user consent)."
+    },
+    {
       "name": "precono_canonicalize",
       "description": "Return RFC 8785 (JCS) canonical JSON text for any JSON document."
     },
@@ -40,8 +44,20 @@
       "description": "Project Precono diagnostics into CI-native formats: GitHub Actions annotations, JUnit XML, Checkstyle XML or Code Climate JSON."
     },
     {
+      "name": "precono_collect",
+      "description": "Run configured checks from .precono/config.json and/or ingest SARIF or GitHub annotations inside the workspace."
+    },
+    {
+      "name": "precono_context",
+      "description": "Render budgeted agent context from workspace diagnostics, optionally filtered against a baseline."
+    },
+    {
       "name": "precono_fix",
       "description": "Apply the fix.edits of Precono diagnostics to an in-memory map of artifact path to source text. Only safe fixes apply unless unsafe is true."
+    },
+    {
+      "name": "precono_list_checks",
+      "description": "List the checks configured in .precono/config.json with their presets and descriptions."
     },
     {
       "name": "precono_migrate",
@@ -50,6 +66,10 @@
     {
       "name": "precono_negotiate_schema",
       "description": "Negotiate the highest common MAJOR.MINOR between offered and supported schema-version arrays."
+    },
+    {
+      "name": "precono_preview_fix",
+      "description": "Preview a unified diff for safe workspace fixes without writing files."
     },
     {
       "name": "precono_profile_trust",
@@ -62,6 +82,10 @@
     {
       "name": "precono_validate",
       "description": "Validate a JSON document against the Precono 0.3.0 schema."
+    },
+    {
+      "name": "precono_verify",
+      "description": "Rerun a configured check after a repair and report resolved, remaining and new diagnostics."
     }
   ],
   "keywords": [
@@ -71,7 +95,10 @@
     "validation",
     "schema",
     "sarif",
-    "lsp"
+    "lsp",
+    "ci",
+    "security",
+    "mcp"
   ],
   "license": "MIT",
   "compatibility": {

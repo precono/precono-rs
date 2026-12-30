@@ -1,19 +1,99 @@
-name: "Precono validate"
-description: "Validate Precono diagnostics JSON documents with the precono CLI"
+name: "Precono diagnostics"
+description: "Validate Precono diagnostics JSON documents or collect, report and annotate diagnostics with the precono CLI"
 inputs:
+  mode:
+    description: "Operation mode: validate (default) or collect"
+    required: false
+    default: "validate"
   files:
-    description: "Space-separated list of files to validate"
-    required: true
-  args:
-    description: "Additional arguments passed to precono validate (for example --profile FILE --registry FILE --strict)"
+    description: "validate: space-separated files to validate; collect --from: artifact input files"
     required: false
     default: ""
+  args:
+    description: "Additional arguments passed to precono validate (validate mode)"
+    required: false
+    default: ""
+  config:
+    description: "collect: path to .precono/config.json (default .precono/config.json)"
+    required: false
+    default: ".precono/config.json"
+  checks:
+    description: "collect: space-separated configured check names (default: all configured checks)"
+    required: false
+    default: ""
+  from:
+    description: "collect: ingest foreign artifacts instead of/alongside checks (sarif or github-annotations)"
+    required: false
+    default: ""
+  baseline:
+    description: "collect: path to a Baseline JSON file"
+    required: false
+    default: ""
+  update-baseline:
+    description: "collect: set to true to write an updated baseline artifact"
+    required: false
+    default: "false"
+  out-dir:
+    description: "collect: directory for precono.json, annotations, summary, SARIF and diff artifacts"
+    required: false
+    default: "precono-out"
+  fix:
+    description: "collect: set to true to produce a safe-fix unified diff preview artifact"
+    required: false
+    default: "false"
+  sarif-upload:
+    description: "collect: set to true to upload the SARIF file to GitHub code scanning"
+    required: false
+    default: "false"
+  fail-on:
+    description: "collect: fail when diagnostics reach this severity (none, error, warning, info or hint)"
+    required: false
+    default: "none"
+  artifact-name:
+    description: "collect: name of the uploaded diagnostics artifact"
+    required: false
+    default: "precono-diagnostics"
+outputs:
+  diagnostics-path:
+    description: "collect: path to the generated precono.json Diagnostics payload"
+    value: ${{ steps.run.outputs.diagnostics-path }}
+  sarif-path:
+    description: "collect: path to the generated SARIF file"
+    value: ${{ steps.run.outputs.sarif-path }}
+  summary-path:
+    description: "collect: path to the generated agent summary"
+    value: ${{ steps.run.outputs.summary-path }}
+  fix-diff-path:
+    description: "collect: path to the optional safe-fix diff preview"
+    value: ${{ steps.run.outputs.fix-diff-path }}
 runs:
   using: "composite"
   steps:
-    - name: Validate with precono
+    - name: Run precono
+      id: run
       shell: bash
       env:
+        PRECONO_MODE: ${{ inputs.mode }}
         PRECONO_FILES: ${{ inputs.files }}
         PRECONO_ARGS: ${{ inputs.args }}
+        PRECONO_CONFIG: ${{ inputs.config }}
+        PRECONO_CHECKS: ${{ inputs.checks }}
+        PRECONO_FROM: ${{ inputs.from }}
+        PRECONO_BASELINE: ${{ inputs.baseline }}
+        PRECONO_UPDATE_BASELINE: ${{ inputs.update-baseline }}
+        PRECONO_OUT_DIR: ${{ inputs.out-dir }}
+        PRECONO_FIX: ${{ inputs.fix }}
+        PRECONO_FAIL_ON: ${{ inputs.fail-on }}
       run: '"$GITHUB_ACTION_PATH/scripts/action-run.sh"'
+    - name: Upload Precono diagnostics artifact
+      if: ${{ inputs.mode == 'collect' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.run.outputs.out-dir }}
+        if-no-files-found: error
+    - name: Upload SARIF to code scanning
+      if: ${{ inputs.mode == 'collect' && inputs.sarif-upload == 'true' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.run.outputs.sarif-path }}

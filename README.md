@@ -288,6 +288,22 @@ and routes messages to sinks.
   diagnostic projections. Non-2xx HTTP responses are reported on stderr and
   cause exit `1`.
 
+### Language server (`precono-lsp`)
+
+`precono-lsp` is a reference Language Server Protocol server over stdio
+(JSON-RPC 2.0 with `Content-Length` framing):
+
+- lifecycle: `initialize` (full document sync, `codeActionProvider`),
+  `shutdown`, `exit`;
+- `textDocument/didOpen`, `didChange`, `didClose`: validates the buffer using
+  the canonical CLI document-target detection and publishes
+  `textDocument/publishDiagnostics` (schema violations at 0:0 with
+  `<pointer> [<keyword>]`; invalid JSON and unknown documents likewise);
+- `textDocument/codeAction`: returns `quickfix` code actions built from
+  `Diagnostic.fix.edits` as LSP `WorkspaceEdit` changes; artifact paths are
+  resolved relative to the open document and converted to `file://` URIs;
+  offset ranges are converted using the artifact file contents.
+
 ## Tests
 
 ```sh

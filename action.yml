@@ -49,6 +49,14 @@ inputs:
     description: "collect: fail when diagnostics reach this severity (none, error, warning, info or hint)"
     required: false
     default: "none"
+  max-classification:
+    description: "collect: enforce a classification boundary (public, internal, private or secret)"
+    required: false
+    default: ""
+  redaction-mode:
+    description: "collect: how to handle content above max-classification (redact or drop)"
+    required: false
+    default: "redact"
   artifact-name:
     description: "collect: name of the uploaded diagnostics artifact"
     required: false
@@ -84,6 +92,8 @@ runs:
         PRECONO_OUT_DIR: ${{ inputs.out-dir }}
         PRECONO_FIX: ${{ inputs.fix }}
         PRECONO_FAIL_ON: ${{ inputs.fail-on }}
+        PRECONO_MAX_CLASSIFICATION: ${{ inputs.max-classification }}
+        PRECONO_REDACTION_MODE: ${{ inputs.redaction-mode }}
       run: '"$GITHUB_ACTION_PATH/scripts/action-run.sh"'
     - name: Upload Precono diagnostics artifact
       if: ${{ inputs.mode == 'collect' }}

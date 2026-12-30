@@ -347,20 +347,49 @@ fn redact_valid_field(field: &str, value: &Value) -> Value {
             _ => Value::String(REDACTED.to_string()),
         },
         "metadata" | "attributes" => match value {
-            Value::Object(map) => Value::Object(
-                map.keys()
-                    .map(|key| (key.clone(), Value::String(REDACTED.to_string())))
-                    .collect(),
-            ),
+            Value::Object(map) if !map.is_empty() => {
+                let mut redacted = Map::new();
+                redacted.insert(REDACTED.to_string(), Value::String(REDACTED.to_string()));
+                Value::Object(redacted)
+            }
+            Value::Object(_) => Value::Object(Map::new()),
             _ => Value::String(REDACTED.to_string()),
         },
         _ => Value::String(REDACTED.to_string()),
     }
 }
 
+fn redact_location_context(location: &mut Value) {
+    let Some(object) = location.as_object_mut() else {
+        return;
+    };
+    if object.contains_key("context") {
+        object.insert("context".to_string(), Value::String(REDACTED.to_string()));
+    }
+}
+
+fn redact_related(related: &mut Value) {
+    let Some(items) = related.as_array_mut() else {
+        return;
+    };
+    for item in items {
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        if object.contains_key("message") {
+            object.insert("message".to_string(), Value::String(REDACTED.to_string()));
+        }
+        if let Some(location) = object.get_mut("location") {
+            redact_location_context(location);
+        }
+    }
+}
+
 /// Schema-preserving counterpart to [`redact_message`]: replaces content
 /// fields with the redaction marker while keeping field shapes valid for
-/// projection and re-parsing.
+/// projection and re-parsing. Also redacts related messages, removes fix
+/// payloads (rationale, links and edit replacements), redacts location
+/// context snippets and replaces metadata/attribute keys as well as values.
 pub fn redact_content_fields(message: &Value) -> Value {
     let Some(object) = message.as_object() else {
         return message.clone();
@@ -370,6 +399,13 @@ pub fn redact_content_fields(message: &Value) -> Value {
         if let Some(value) = redacted.get(field).cloned() {
             redacted.insert(field.to_string(), redact_valid_field(field, &value));
         }
+    }
+    if let Some(related) = redacted.get_mut("related") {
+        redact_related(related);
+    }
+    redacted.remove("fix");
+    if let Some(location) = redacted.get_mut("location") {
+        redact_location_context(location);
     }
     Value::Object(redacted)
 }
@@ -598,7 +634,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(redacted["message"], "[redacted]");
-        assert_eq!(redacted["metadata"]["acme.secret_note"], "[redacted]");
+        assert_eq!(redacted["metadata"], json!({"[redacted]": "[redacted]"}));
         assert_eq!(redacted["notes"][0], "[redacted]");
         assert!(crate::validate("diagnostic", &redacted).is_empty());
         assert!(apply_classification_boundary_value(
@@ -608,5 +644,46 @@ mod tests {
             RedactionMode::Drop,
         )
         .is_none());
+    }
+    #[test]
+    fn redaction_covers_related_fix_location_and_metadata_keys() {
+        let message = json!({
+            "code": "ACME_LEAK",
+            "severity": "error",
+            "message": "secret message",
+            "source": "acme",
+            "classification": "secret",
+            "metadata": {"acme.api_key": "sk-secret"},
+            "location": {
+                "artifact": "src/a.py",
+                "context": "API_KEY = 'sk-secret'"
+            },
+            "related": [{
+                "code": "ACME_OTHER",
+                "message": "related secret",
+                "location": {"artifact": "src/a.py", "context": "related context"}
+            }],
+            "fix": {
+                "applicability": "safe",
+                "rationale": "leaks sk-secret",
+                "links": ["https://example.test/secret-token"],
+                "edits": [{
+                    "location": {"artifact": "src/a.py", "range": {"start": {"offset": 0}, "end": {"offset": 2}}},
+                    "replacement": "secret replacement"
+                }]
+            }
+        });
+        let redacted = redact_content_fields(&message);
+        assert_eq!(redacted["message"], "[redacted]");
+        assert_eq!(redacted["metadata"], json!({"[redacted]": "[redacted]"}));
+        assert_eq!(redacted["location"]["context"], "[redacted]");
+        assert_eq!(redacted["location"]["artifact"], "src/a.py");
+        assert_eq!(redacted["related"][0]["message"], "[redacted]");
+        assert_eq!(redacted["related"][0]["location"]["context"], "[redacted]");
+        assert!(redacted.get("fix").is_none());
+        assert!(
+            crate::validate("diagnostic", &redacted).is_empty(),
+            "{redacted}"
+        );
     }
 }

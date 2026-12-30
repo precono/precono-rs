@@ -33,6 +33,9 @@ jobs:
         run: |
           PRECONO_CLI="$PWD/target/debug/precono" bash scripts/test-action.sh
           bash scripts/test-package-metadata.sh
+          bash scripts/test-checksum.sh
+          python3 scripts/check-release-metadata.py
+          bash scripts/test-release-metadata.sh
 
   package:
     runs-on: ubuntu-latest

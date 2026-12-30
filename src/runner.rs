@@ -1,7 +1,7 @@
 //! Tool runner and foreign-format normalizers used by `precono run`,
 //! `precono collect --from`, the MCP workspace tools and the GitHub Action.
 
-use crate::config::CheckConfig;
+use crate::config::{AdapterConfig, CheckConfig};
 use crate::diagnostic::Diagnostic;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -97,7 +97,67 @@ fn read_limited<R: Read>(mut reader: R, max: usize) -> std::io::Result<(Vec<u8>,
     Ok((out, truncated))
 }
 
+/// Environment variables passed through to configured check commands.
+///
+/// Everything else (tokens, cloud credentials, API keys, CI secrets) is
+/// dropped so an untrusted check command cannot exfiltrate the host
+/// environment. Only toolchain and platform plumbing is inherited.
+pub const SAFE_CHECK_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO_TARGET_DIR",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOCACHE",
+    "GOENV",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "PYTHONPATH",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "WINDIR",
+    "ComSpec",
+    "COMSPEC",
+    "PATHEXT",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
+];
+
+fn build_check_command(program: &str, args: &[String], cwd: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for name in SAFE_CHECK_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+}
+
 /// Execute an argv command without a shell, capturing both output streams.
+/// The child environment is scrubbed to [`SAFE_CHECK_ENV`].
 pub fn run_command(
     command: &[String],
     cwd: &Path,
@@ -106,12 +166,7 @@ pub fn run_command(
     let Some(program) = command.first() else {
         return Err("empty command".to_string());
     };
-    let mut child = Command::new(program)
-        .args(&command[1..])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    let mut child = build_check_command(program, &command[1..], cwd)
         .spawn()
         .map_err(|error| format!("cannot run `{program}`: {error}"))?;
     let stdout = child
@@ -206,14 +261,21 @@ pub fn run_check(
     root_dir: &Path,
     limits: &RunLimits,
 ) -> Result<CheckRun, String> {
-    let stream = preset_stream(&check.preset).ok_or_else(|| {
-        format!(
-            "check `{}` uses unknown preset `{}`; expected one of: {}",
-            check.name,
-            check.preset,
-            PRESET_NAMES.join(", ")
-        )
-    })?;
+    let stream = if let Some(adapter) = &check.adapter {
+        match adapter.stream.as_deref() {
+            Some("stderr") => OutputStream::Stderr,
+            _ => OutputStream::Stdout,
+        }
+    } else {
+        preset_stream(&check.preset).ok_or_else(|| {
+            format!(
+                "check `{}` uses unknown preset `{}`; expected one of: {}",
+                check.name,
+                check.preset,
+                PRESET_NAMES.join(", ")
+            )
+        })?
+    };
     let cwd = resolve_check_cwd(check, root_dir)?;
     let capture = run_command(&check.command, &cwd, limits)?;
     let (primary, passthrough) = match stream {
@@ -221,8 +283,11 @@ pub fn run_check(
         OutputStream::Stderr => (capture.stderr, capture.stdout),
     };
     let text = String::from_utf8_lossy(&primary);
-    let diagnostics = parse_primary_output(&check.preset, &text)
-        .map_err(|error| format!("check `{}` ({}): {error}", check.name, check.preset))?;
+    let diagnostics = match &check.adapter {
+        Some(adapter) => parse_adapter_output(adapter, &text),
+        None => parse_primary_output(&check.preset, &text),
+    }
+    .map_err(|error| format!("check `{}` ({}): {error}", check.name, check.preset))?;
     let diagnostics = relativize_artifacts(diagnostics, &cwd);
     let diagnostics = hydrate_line_column_fixes(diagnostics, &[cwd.as_path(), root_dir]);
     Ok(CheckRun {
@@ -425,6 +490,164 @@ fn parse_primary_output(preset: &str, text: &str) -> Result<Vec<Diagnostic>, Str
         "go-vet" => parse_go_vet_output(text),
         other => Err(format!("unknown preset `{other}`")),
     }
+}
+
+fn value_path<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = value;
+    for segment in path.split('.') {
+        current = current.get(segment)?;
+    }
+    Some(current)
+}
+
+fn adapter_string(entry: &Value, adapter: &AdapterConfig, field: &str) -> Option<String> {
+    let path = adapter
+        .fields
+        .get(field)
+        .map(String::as_str)
+        .unwrap_or(field);
+    let value = value_path(entry, path)?;
+    match value {
+        Value::String(text) if !text.is_empty() => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn adapter_u64(entry: &Value, adapter: &AdapterConfig, field: &str) -> Option<u64> {
+    let path = adapter
+        .fields
+        .get(field)
+        .map(String::as_str)
+        .unwrap_or(field);
+    let value = value_path(entry, path)?;
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn parse_adapter_output(adapter: &AdapterConfig, text: &str) -> Result<Vec<Diagnostic>, String> {
+    let entries: Vec<Value> = match adapter.format.as_str() {
+        "json" => {
+            let value: Value = serde_json::from_str(text)
+                .map_err(|error| format!("invalid adapter JSON: {error}"))?;
+            let array = if let Some(items_path) = &adapter.items {
+                value_path(&value, items_path).and_then(Value::as_array)
+            } else if let Some(items) = value.as_array() {
+                Some(items)
+            } else {
+                value
+                    .get("diagnostics")
+                    .or_else(|| value.get("results"))
+                    .and_then(Value::as_array)
+            };
+            let array = array.ok_or_else(|| {
+                "adapter JSON must be an array or use `items` to select an array path".to_string()
+            })?;
+            array.clone()
+        }
+        "jsonl" => {
+            let mut entries = Vec::new();
+            for (index, line) in text.lines().enumerate() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let value: Value = serde_json::from_str(line).map_err(|error| {
+                    format!("invalid adapter JSONL on line {}: {error}", index + 1)
+                })?;
+                entries.push(value);
+            }
+            entries
+        }
+        "regex" => {
+            let pattern = adapter
+                .pattern
+                .as_deref()
+                .ok_or_else(|| "regex adapter is missing a pattern".to_string())?;
+            let regex = regex::Regex::new(pattern)
+                .map_err(|error| format!("invalid adapter regex: {error}"))?;
+            let group_names: Vec<String> = regex
+                .capture_names()
+                .flatten()
+                .map(str::to_string)
+                .collect();
+            let mut entries = Vec::new();
+            for line in text.lines() {
+                let Some(captures) = regex.captures(line) else {
+                    continue;
+                };
+                let mut object = Map::new();
+                for name in &group_names {
+                    if let Some(value) = captures.name(name) {
+                        object.insert(name.clone(), Value::String(value.as_str().to_string()));
+                    }
+                }
+                entries.push(Value::Object(object));
+            }
+            entries
+        }
+        other => return Err(format!("unknown adapter format `{other}`")),
+    };
+    let mut diagnostics = Vec::new();
+    for entry in &entries {
+        if !entry.is_object() {
+            continue;
+        }
+        let source = adapter
+            .source
+            .clone()
+            .unwrap_or_else(|| "custom".to_string());
+        let prefix = adapter
+            .code_prefix
+            .clone()
+            .unwrap_or_else(|| source.to_ascii_uppercase());
+        let raw_code = adapter_string(entry, adapter, "code");
+        let code = normalize_tool_code(&prefix, raw_code.as_deref(), "DIAGNOSTIC");
+        let severity = match adapter_string(entry, adapter, "severity") {
+            Some(value) => severity_from_text(&value),
+            None => adapter.default_severity.as_deref().unwrap_or("warning"),
+        };
+        let message = adapter_string(entry, adapter, "message").unwrap_or_else(|| code.clone());
+        let file = adapter_string(entry, adapter, "file");
+        let location = location_value(
+            file.as_deref(),
+            adapter_u64(entry, adapter, "line"),
+            adapter_u64(entry, adapter, "column"),
+            adapter_u64(entry, adapter, "end_line"),
+            adapter_u64(entry, adapter, "end_column"),
+        );
+        let notes_path = adapter
+            .fields
+            .get("notes")
+            .map(String::as_str)
+            .unwrap_or("notes");
+        let notes = value_path(entry, notes_path)
+            .map(|value| match value {
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|note| !note.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+                Value::String(note) if !note.is_empty() => vec![note.clone()],
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        diagnostics.push(build_diagnostic(
+            &source,
+            code,
+            severity,
+            message,
+            location,
+            notes,
+            metadata_with_raw(raw_code.as_deref()),
+            None,
+        )?);
+    }
+    Ok(diagnostics)
 }
 
 fn normalized_upper_token(raw: &str) -> String {

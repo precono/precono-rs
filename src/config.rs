@@ -10,12 +10,25 @@ pub const DEFAULT_CONFIG_RELATIVE: &str = ".precono/config.json";
 pub const DEFAULT_BASELINE_RELATIVE: &str = ".precono/baseline.json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterConfig {
+    pub format: String,
+    pub items: Option<String>,
+    pub fields: BTreeMap<String, String>,
+    pub pattern: Option<String>,
+    pub source: Option<String>,
+    pub code_prefix: Option<String>,
+    pub default_severity: Option<String>,
+    pub stream: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckConfig {
     pub name: String,
     pub preset: String,
     pub command: Vec<String>,
     pub cwd: Option<String>,
     pub description: Option<String>,
+    pub adapter: Option<AdapterConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +65,147 @@ fn validate_relative_path(value: &str, what: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn parse_adapter_config(check_name: &str, value: &Value) -> Result<AdapterConfig, String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!(
+            "check `{check_name}` field `adapter` must be an object"
+        ));
+    };
+    for key in object.keys() {
+        if ![
+            "format",
+            "items",
+            "fields",
+            "pattern",
+            "source",
+            "code_prefix",
+            "default_severity",
+            "stream",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(format!(
+                "check `{check_name}` adapter has unknown field `{key}`"
+            ));
+        }
+    }
+    let format = string_field(object, "format")?.ok_or_else(|| {
+        format!("check `{check_name}` adapter is missing required field `format`")
+    })?;
+    if !["json", "jsonl", "regex"].contains(&format.as_str()) {
+        return Err(format!(
+            "check `{check_name}` adapter format `{format}` must be json, jsonl or regex"
+        ));
+    }
+    let items = string_field(object, "items")?;
+    let pattern = string_field(object, "pattern")?;
+    if format == "regex" && pattern.is_none() {
+        return Err(format!(
+            "check `{check_name}` regex adapter requires a `pattern`"
+        ));
+    }
+    if format != "regex" && pattern.is_some() {
+        return Err(format!(
+            "check `{check_name}` adapter `pattern` is only valid for format `regex`"
+        ));
+    }
+    if let Some(pattern) = &pattern {
+        regex::Regex::new(pattern)
+            .map_err(|error| format!("check `{check_name}` adapter pattern is invalid: {error}"))?;
+    }
+    let source = string_field(object, "source")?;
+    if let Some(source) = &source {
+        if !valid_source(source) {
+            return Err(format!(
+                "check `{check_name}` adapter source `{source}` must match ^[a-z][a-z0-9_]*$"
+            ));
+        }
+    }
+    let code_prefix = string_field(object, "code_prefix")?;
+    if let Some(prefix) = &code_prefix {
+        if !valid_prefix(prefix) {
+            return Err(format!(
+                "check `{check_name}` adapter code_prefix `{prefix}` must match ^[A-Z][A-Z0-9_]*$"
+            ));
+        }
+    }
+    let default_severity = string_field(object, "default_severity")?;
+    if let Some(severity) = &default_severity {
+        if !["error", "warning", "info", "hint"].contains(&severity.as_str()) {
+            return Err(format!(
+                "check `{check_name}` adapter default_severity must be error, warning, info or hint"
+            ));
+        }
+    }
+    let stream = string_field(object, "stream")?;
+    if let Some(stream) = &stream {
+        if !["stdout", "stderr"].contains(&stream.as_str()) {
+            return Err(format!(
+                "check `{check_name}` adapter stream must be stdout or stderr"
+            ));
+        }
+    }
+    let mut fields = BTreeMap::new();
+    if let Some(fields_value) = object.get("fields") {
+        let Some(fields_object) = fields_value.as_object() else {
+            return Err(format!(
+                "check `{check_name}` adapter `fields` must be an object"
+            ));
+        };
+        for (field, path) in fields_object {
+            if ![
+                "code",
+                "message",
+                "severity",
+                "file",
+                "line",
+                "column",
+                "end_line",
+                "end_column",
+                "notes",
+            ]
+            .contains(&field.as_str())
+            {
+                return Err(format!(
+                    "check `{check_name}` adapter has unknown field mapping `{field}`"
+                ));
+            }
+            let Some(path) = path.as_str().filter(|value| !value.is_empty()) else {
+                return Err(format!(
+                    "check `{check_name}` adapter field mapping `{field}` must be a non-empty string"
+                ));
+            };
+            fields.insert(field.clone(), path.to_string());
+        }
+    }
+    Ok(AdapterConfig {
+        format,
+        items,
+        fields,
+        pattern,
+        source,
+        code_prefix,
+        default_severity,
+        stream,
+    })
+}
+
+fn valid_source(value: &str) -> bool {
+    let mut characters = value.chars();
+    matches!(characters.next(), Some(first) if first.is_ascii_lowercase())
+        && characters.all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        })
+}
+
+fn valid_prefix(value: &str) -> bool {
+    let mut characters = value.chars();
+    matches!(characters.next(), Some(first) if first.is_ascii_uppercase())
+        && characters.all(|character| {
+            character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+        })
 }
 
 impl ProjectConfig {
@@ -97,18 +251,33 @@ impl ProjectConfig {
                 return Err(format!("check `{name}` must be an object"));
             };
             for key in check_object.keys() {
-                if !["preset", "command", "cwd", "description"].contains(&key.as_str()) {
+                if !["preset", "command", "cwd", "description", "adapter"].contains(&key.as_str()) {
                     return Err(format!("check `{name}` has unknown field `{key}`"));
                 }
             }
             let preset = string_field(check_object, "preset")?
                 .ok_or_else(|| format!("check `{name}` is missing required field `preset`"))?;
-            if !is_known_preset(&preset) {
-                return Err(format!(
-                    "check `{name}` uses unknown preset `{preset}`; expected one of: {}",
-                    crate::runner::PRESET_NAMES.join(", ")
-                ));
-            }
+            let adapter = if preset == "custom" {
+                let Some(value) = check_object.get("adapter") else {
+                    return Err(format!(
+                        "check `{name}` uses preset `custom` and requires an `adapter` object"
+                    ));
+                };
+                Some(parse_adapter_config(name, value)?)
+            } else {
+                if check_object.contains_key("adapter") {
+                    return Err(format!(
+                        "check `{name}` may only declare `adapter` with preset `custom`"
+                    ));
+                }
+                if !is_known_preset(&preset) {
+                    return Err(format!(
+                        "check `{name}` uses unknown preset `{preset}`; expected one of: {} or custom",
+                        crate::runner::PRESET_NAMES.join(", ")
+                    ));
+                }
+                None
+            };
             let command = match check_object.get("command") {
                 Some(Value::Array(items)) if !items.is_empty() => {
                     let mut argv = Vec::with_capacity(items.len());
@@ -151,6 +320,7 @@ impl ProjectConfig {
                     command,
                     cwd,
                     description,
+                    adapter,
                 },
             );
         }

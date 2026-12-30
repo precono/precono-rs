@@ -59,6 +59,9 @@ Options:
                      redact (default) or drop content above a sink clearance
   --sink-clearance URI=LEVEL
                      Set a per-sink maximum classification (repeatable)
+  --http-retries N   Retries for OTLP HTTP/protobuf delivery (default: 2)
+  --http-retry-delay-ms N  Delay between retries in ms (default: 200)
+  --http-header NAME=VALUE  Extra HTTP header for OTLP HTTP sinks (repeatable)
   --sink URI         Output sink: text://, jsonl://, sarif://, otlp://,
                      agent://, github-annotations://, junit://, checkstyle://
                      or codeclimate:// with target stdout, stderr or a file path,
@@ -85,6 +88,16 @@ struct Options {
     max_classification: Option<Classification>,
     redaction_mode: RedactionMode,
     sink_clearances: BTreeMap<String, Classification>,
+    http_retries: u32,
+    http_retry_delay_ms: u64,
+    http_headers: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HttpDelivery {
+    retries: u32,
+    retry_delay_ms: u64,
+    headers: Vec<(String, String)>,
 }
 
 fn take_value(args: &[String], index: &mut usize, name: &str) -> Result<String, (i32, String)> {
@@ -110,6 +123,9 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, (i32, String)> {
         max_classification: None,
         redaction_mode: RedactionMode::Redact,
         sink_clearances: BTreeMap::new(),
+        http_retries: 2,
+        http_retry_delay_ms: 200,
+        http_headers: Vec::new(),
     };
     let mut index = 0;
     while index < args.len() {
@@ -165,6 +181,47 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, (i32, String)> {
                     .map_err(|message| (EXIT_USAGE, format!("preconod: {message}")))?;
                 options.sink_clearances.insert(uri.to_string(), level);
             }
+            "--http-retries" => {
+                let value = take_value(args, &mut index, "--http-retries")?;
+                options.http_retries = value.parse::<u32>().map_err(|_| {
+                    (
+                        EXIT_USAGE,
+                        "preconod: --http-retries must be a non-negative integer".to_string(),
+                    )
+                })?;
+            }
+            "--http-retry-delay-ms" => {
+                let value = take_value(args, &mut index, "--http-retry-delay-ms")?;
+                options.http_retry_delay_ms = value.parse::<u64>().map_err(|_| {
+                    (
+                        EXIT_USAGE,
+                        "preconod: --http-retry-delay-ms must be a non-negative integer"
+                            .to_string(),
+                    )
+                })?;
+            }
+            "--http-header" => {
+                let value = take_value(args, &mut index, "--http-header")?;
+                let Some((name, header_value)) = value.split_once('=') else {
+                    return Err((
+                        EXIT_USAGE,
+                        "preconod: --http-header requires NAME=VALUE".to_string(),
+                    ));
+                };
+                let valid_name = !name.is_empty()
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+                    });
+                if !valid_name || header_value.contains('\r') || header_value.contains('\n') {
+                    return Err((
+                        EXIT_USAGE,
+                        "preconod: invalid --http-header name or value".to_string(),
+                    ));
+                }
+                options
+                    .http_headers
+                    .push((name.to_string(), header_value.to_string()));
+            }
             "--metrics-json" => {
                 options.metrics_path = Some(take_value(args, &mut index, "--metrics-json")?)
             }
@@ -196,10 +253,11 @@ struct SinkState {
     diagnostics: Vec<Diagnostic>,
     file: Option<File>,
     failed: bool,
+    http: HttpDelivery,
 }
 
 impl SinkState {
-    fn open(spec: SinkSpec, dry_run: bool) -> Result<Self, String> {
+    fn open(spec: SinkSpec, dry_run: bool, http: HttpDelivery) -> Result<Self, String> {
         let file = match &spec.target {
             SinkTarget::File(path) if !dry_run => Some(
                 File::create(path)
@@ -214,6 +272,7 @@ impl SinkState {
             diagnostics: Vec::new(),
             file,
             failed: false,
+            http,
         })
     }
 
@@ -245,7 +304,8 @@ impl SinkState {
                 } else {
                     "application/json"
                 };
-                if let Err(error) = post_otlp_http(authority, path, bytes, content_type) {
+                if let Err(error) = post_otlp_http(authority, path, bytes, content_type, &self.http)
+                {
                     eprintln!("preconod: {error}");
                     self.failed = true;
                 }
@@ -331,31 +391,36 @@ impl SinkState {
     }
 }
 
-fn post_otlp_http(
+fn post_otlp_http_once(
     authority: &str,
     path: &str,
     body: &[u8],
     content_type: &str,
-) -> Result<(), String> {
+    headers: &[(String, String)],
+) -> Result<(), (String, bool)> {
     let address = authority
         .to_socket_addrs()
-        .map_err(|error| format!("cannot resolve {authority}: {error}"))?
+        .map_err(|error| (format!("cannot resolve {authority}: {error}"), true))?
         .next()
-        .ok_or_else(|| format!("cannot resolve {authority}"))?;
+        .ok_or_else(|| (format!("cannot resolve {authority}"), true))?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))
-        .map_err(|error| format!("cannot connect to {authority}: {error}"))?;
+        .map_err(|error| (format!("cannot connect to {authority}: {error}"), true))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    let mut head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
     stream
         .write_all(head.as_bytes())
-        .map_err(|error| format!("cannot write to {authority}: {error}"))?;
+        .map_err(|error| (format!("cannot write to {authority}: {error}"), true))?;
     stream
         .write_all(body)
-        .map_err(|error| format!("cannot write to {authority}: {error}"))?;
+        .map_err(|error| (format!("cannot write to {authority}: {error}"), true))?;
     let _ = stream.flush();
     let mut response = String::new();
     let _ = stream.read_to_string(&mut response);
@@ -364,13 +429,39 @@ fn post_otlp_http(
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("invalid HTTP response from {authority}"))?;
+        .ok_or_else(|| (format!("invalid HTTP response from {authority}"), true))?;
     if (200..300).contains(&status) {
         Ok(())
     } else {
-        Err(format!(
-            "OTLP/HTTP endpoint {authority}{path} returned HTTP {status}"
+        let retryable = status == 429 || (500..600).contains(&status);
+        Err((
+            format!("OTLP/HTTP endpoint {authority}{path} returned HTTP {status}"),
+            retryable,
         ))
+    }
+}
+
+fn post_otlp_http(
+    authority: &str,
+    path: &str,
+    body: &[u8],
+    content_type: &str,
+    delivery: &HttpDelivery,
+) -> Result<(), String> {
+    let mut attempt = 0u32;
+    loop {
+        match post_otlp_http_once(authority, path, body, content_type, &delivery.headers) {
+            Ok(()) => return Ok(()),
+            Err((message, retryable)) => {
+                if !retryable || attempt >= delivery.retries {
+                    return Err(message);
+                }
+                attempt += 1;
+                if delivery.retry_delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delivery.retry_delay_ms));
+                }
+            }
+        }
     }
 }
 
@@ -461,6 +552,7 @@ struct Aggregator {
     sink_clearances: BTreeMap<String, Classification>,
     classification_redacted: u64,
     classification_dropped: u64,
+    http_delivery: HttpDelivery,
 }
 
 impl Aggregator {
@@ -531,7 +623,10 @@ impl Aggregator {
             {
                 continue;
             }
-            match parse_route_sink(&uri).and_then(|spec| SinkState::open(spec, self.dry_run)) {
+            let http_delivery = self.http_delivery.clone();
+            match parse_route_sink(&uri)
+                .and_then(|spec| SinkState::open(spec, self.dry_run, http_delivery))
+            {
                 Ok(state) => self.policy_sinks.push((uri, state)),
                 Err(message) => eprintln!("preconod: {message}"),
             }
@@ -893,9 +988,14 @@ fn run(args: &[String]) -> i32 {
         eprintln!("{}", format_violation(path, violation));
     }
 
+    let http_delivery = HttpDelivery {
+        retries: options.http_retries,
+        retry_delay_ms: options.http_retry_delay_ms,
+        headers: options.http_headers.clone(),
+    };
     let mut sinks = Vec::new();
     for spec in options.sinks {
-        match SinkState::open(spec, options.dry_run) {
+        match SinkState::open(spec, options.dry_run, http_delivery.clone()) {
             Ok(sink) => sinks.push(sink),
             Err(message) => {
                 eprintln!("preconod: {message}");
@@ -957,7 +1057,7 @@ fn run(args: &[String]) -> i32 {
                         return EXIT_USAGE;
                     }
                 };
-                match SinkState::open(spec, options.dry_run) {
+                match SinkState::open(spec, options.dry_run, http_delivery.clone()) {
                     Ok(state) => policy_sinks.push((rule.sink.clone(), state)),
                     Err(message) => {
                         eprintln!("preconod: {message}");
@@ -993,6 +1093,7 @@ fn run(args: &[String]) -> i32 {
         sink_clearances: options.sink_clearances,
         classification_redacted: 0,
         classification_dropped: 0,
+        http_delivery,
     };
 
     if let Some(socket) = &options.listen {

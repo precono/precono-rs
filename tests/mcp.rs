@@ -111,6 +111,7 @@ fn modern_discover_advertises_capabilities_and_cache_hints() {
     assert_eq!(result["supportedVersions"], json!(["2026-07-28"]));
     assert_eq!(result["capabilities"]["tools"], json!({}));
     assert_eq!(result["capabilities"]["resources"], json!({}));
+    assert_eq!(result["capabilities"]["prompts"], json!({}));
     assert_eq!(result["ttlMs"], 3_600_000);
     assert_eq!(result["cacheScope"], "public");
     assert_eq!(
@@ -165,6 +166,14 @@ fn modern_tools_list_is_deterministic_and_schema_valid() {
     for tool in result["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert_eq!(tool["outputSchema"]["type"], "object", "{tool}");
+        assert!(
+            tool["outputSchema"].get("properties").is_some()
+                || tool["outputSchema"].get("oneOf").is_some()
+                || tool["outputSchema"].get("additionalProperties").is_some(),
+            "output schema for {} is generic: {}",
+            tool["name"],
+            tool["outputSchema"]
+        );
         if tool["name"] == "precono_apply_fix" {
             assert_eq!(tool["annotations"]["readOnlyHint"], false, "{tool}");
             assert_eq!(tool["annotations"]["destructiveHint"], true, "{tool}");
@@ -518,6 +527,12 @@ fn protocol_errors_and_version_negotiation() {
     let tool_error = response_for(&responses, 4);
     assert_eq!(tool_error["result"]["isError"], true);
     assert_eq!(tool_error["result"]["resultType"], "complete");
+    let error_payload = &tool_error["result"]["structuredContent"];
+    assert_eq!(error_payload["schema_version"], "0.3.0");
+    assert_eq!(error_payload["diagnostics"][0]["source"], "mcp");
+    assert_eq!(error_payload["diagnostics"][0]["code"], "MCP_TOOL_ERROR");
+    assert_eq!(error_payload["diagnostics"][0]["severity"], "error");
+    assert!(error_payload["diagnostics"][0]["message"].is_string());
     assert!(call_tool_text(&responses, 4).contains("missing required argument"));
 }
 
@@ -610,7 +625,7 @@ fn workspace_list_collect_and_context_tools() {
         ),
     ];
     let refs: Vec<&str> = requests.iter().map(String::as_str).collect();
-    let responses = run_lines_with_args(&["--workspace", &workspace], &refs);
+    let responses = run_lines_with_args(&["--workspace", &workspace, "--allow-exec"], &refs);
     let checks = call_tool_structured(&responses, 1);
     assert_eq!(checks["checks"][0]["name"], "lint");
     assert_eq!(checks["checks"][0]["preset"], "sarif");
@@ -640,7 +655,7 @@ fn workspace_list_collect_and_context_tools() {
         "tools/call",
         json!({"name": "precono_context", "arguments": {"baseline": true}}),
     );
-    let responses = run_lines_with_args(&["--workspace", &workspace], &[&request]);
+    let responses = run_lines_with_args(&["--workspace", &workspace, "--allow-exec"], &[&request]);
     let context = call_tool_structured(&responses, 4);
     assert_eq!(context["count"], 0);
     assert!(context["total"].as_u64().unwrap() >= 1);
@@ -777,7 +792,7 @@ fn workspace_verify_reports_resolved_and_remaining() {
         json!({"name": "precono_verify", "arguments": {"before": [diagnostic]}}),
     );
     let refs = [resolved_request.as_str(), remaining_request.as_str()];
-    let responses = run_lines_with_args(&["--workspace", &workspace], &refs);
+    let responses = run_lines_with_args(&["--workspace", &workspace, "--allow-exec"], &refs);
     let resolved = call_tool_structured(&responses, 1);
     assert_eq!(resolved["resolved"], 1);
     assert_eq!(resolved["remaining"], 0);
@@ -786,4 +801,187 @@ fn workspace_verify_reports_resolved_and_remaining() {
     let remaining = call_tool_structured(&responses, 2);
     assert_eq!(remaining["remaining"], 1);
     assert_eq!(remaining["resolved"], 0);
+}
+
+#[test]
+fn workspace_exec_gate_and_config_hash_pinning() {
+    let (dir, _diagnostic, _) = workspace_fixture("mcp-workspace-exec-trust");
+    let workspace = path_str(dir.path());
+    let collect = modern_call(
+        1,
+        "tools/call",
+        json!({"name": "precono_collect", "arguments": {}}),
+    );
+    let responses = run_lines_with_args(&["--workspace", &workspace], &[&collect]);
+    assert_eq!(response_for(&responses, 1)["result"]["isError"], true);
+    let error = call_tool_structured(&responses, 1);
+    assert_eq!(error["diagnostics"][0]["code"], "MCP_TOOL_ERROR");
+    assert!(call_tool_text(&responses, 1).contains("--allow-exec"));
+
+    let config_bytes = fs::read(dir.join(".precono/config.json")).unwrap();
+    let digest = precono::sha256::sha256_hex(&config_bytes);
+    let responses = run_lines_with_args(
+        &[
+            "--workspace",
+            &workspace,
+            "--allow-exec",
+            "--trusted-config-sha256",
+            &digest,
+        ],
+        &[&collect],
+    );
+    let collected = call_tool_structured(&responses, 1);
+    assert_eq!(collected["count"], 1);
+
+    let wrong = "0".repeat(64);
+    let responses = run_lines_with_args(
+        &[
+            "--workspace",
+            &workspace,
+            "--allow-exec",
+            "--trusted-config-sha256",
+            &wrong,
+        ],
+        &[&collect],
+    );
+    assert_eq!(response_for(&responses, 1)["result"]["isError"], true);
+    assert!(call_tool_text(&responses, 1).contains("pinned"));
+}
+
+#[test]
+fn prompts_list_and_get_are_available() {
+    let list = modern_call(1, "prompts/list", json!({}));
+    let get_triage = modern_call(
+        2,
+        "prompts/get",
+        json!({"name": "precono_triage", "arguments": {"checks": "lint,types"}}),
+    );
+    let get_repair = modern_call(
+        3,
+        "prompts/get",
+        json!({"name": "precono_repair", "arguments": {"check": "lint"}}),
+    );
+    let unknown = modern_call(4, "prompts/get", json!({"name": "missing"}));
+    let refs = [
+        list.as_str(),
+        get_triage.as_str(),
+        get_repair.as_str(),
+        unknown.as_str(),
+    ];
+    let responses = run_lines(&refs);
+    let prompts = response_for(&responses, 1)["result"]["prompts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0]["name"], "precono_triage");
+    let triage = &response_for(&responses, 2)["result"];
+    let text = triage["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(text.contains("--allow-exec"));
+    assert!(text.contains("lint,types"));
+    let repair = &response_for(&responses, 3)["result"];
+    assert!(repair["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("--allow-write"));
+    assert_eq!(response_for(&responses, 4)["error"]["code"], -32602);
+}
+
+#[test]
+fn http_transport_requires_bearer_auth_and_serves_discover_and_tools() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let addr = format!("127.0.0.1:{port}");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_precono-mcp"))
+        .args(["--http", &addr])
+        .env("PRECONO_MCP_TOKEN", "test-secret-token")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn precono-mcp http");
+
+    let mut ready = false;
+    for _ in 0..100 {
+        if TcpStream::connect(&addr).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ready, "HTTP server did not start");
+
+    fn request(addr: &str, raw: &str) -> String {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    let unauthorized = request(
+        &addr,
+        "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+    );
+    assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
+    assert!(
+        unauthorized
+            .to_ascii_lowercase()
+            .contains("www-authenticate: bearer"),
+        "{unauthorized}"
+    );
+
+    let discover = modern_call(7, "server/discover", json!({}));
+    let authorized = request(
+        &addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            discover.len(),
+            discover
+        ),
+    );
+    assert!(authorized.starts_with("HTTP/1.1 200"), "{authorized}");
+    let body = authorized.split("\r\n\r\n").nth(1).unwrap();
+    let payload: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(
+        payload["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+
+    let health = request(&addr, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    assert!(health.contains("\"status\":\"ok\""));
+
+    let metadata = request(
+        &addr,
+        "GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: localhost:9999\r\n\r\n",
+    );
+    assert!(metadata.starts_with("HTTP/1.1 200"), "{metadata}");
+    let body = metadata.split("\r\n\r\n").nth(1).unwrap();
+    let payload: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(payload["resource"], "http://localhost:9999/mcp");
+    assert_eq!(payload["bearer_methods_supported"], json!(["header"]));
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn http_transport_refuses_to_start_without_token() {
+    let status = Command::new(env!("CARGO_BIN_EXE_precono-mcp"))
+        .args(["--http", "127.0.0.1:0"])
+        .env_remove("PRECONO_MCP_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .status()
+        .expect("run precono-mcp");
+    assert!(!status.success());
 }

@@ -51,5 +51,9 @@ jobs:
           staging="$(mktemp -d)"
           gh release download "$TAG" --repo "${GITHUB_REPOSITORY}" --dir "$staging" --clobber
           cp sbom.json "$staging/sbom.json"
-          (cd "$staging" && sha256sum --ignore-missing -- *.tar.gz *.mcpb sbom.json precono.rb scoop-precono.json install.sh > SHA256SUMS)
+          (
+            cd "$staging"
+            files="$(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort)"
+            printf '%s\n' "${files}" | xargs -r sha256sum -- > SHA256SUMS
+          )
           gh release upload "$TAG" "$staging/sbom.json" "$staging/SHA256SUMS" --repo "${GITHUB_REPOSITORY}" --clobber

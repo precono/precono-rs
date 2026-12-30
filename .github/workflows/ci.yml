@@ -48,3 +48,18 @@ jobs:
           name: precono-crate
           path: target/package/precono-*.crate
           if-no-files-found: error
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build API documentation
+        run: cargo doc --no-deps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: precono-rustdoc
+          path: target/doc
+          if-no-files-found: error

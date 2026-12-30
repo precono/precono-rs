@@ -1,8 +1,8 @@
 //! Deterministic malformed-input smoke tests.
 
 use precono::{
-    canonical_json, decode_stream, parse_policy, validate, Channel, Diagnostic, Diagnostics,
-    LogEvent,
+    apply_fixes, canonical_json, decode_stream, migrate, parse_policy, validate, Channel,
+    Diagnostic, Diagnostics, LogEvent,
 };
 use serde_json::{json, Value};
 
@@ -149,4 +149,48 @@ fn deeply_nested_input_is_handled() {
     // Validating an object that is not a recognized target shape is safe.
     let errors = validate("diagnostics", &node);
     assert!(!errors.is_empty());
+}
+
+#[test]
+fn property_invariants_on_random_documents() {
+    let mut rng = Rng(SEED + 5);
+    let targets = [
+        "diagnostic",
+        "location",
+        "channel",
+        "log_event",
+        "diagnostics",
+        "provenance",
+        "stream_envelope",
+        "policy",
+    ];
+    let mut sources = std::collections::BTreeMap::new();
+    sources.insert("a.txt".to_string(), "hello 😀 world".to_string());
+    for _ in 0..80 {
+        let value = random_json(&mut rng, 0);
+        for target in targets {
+            for violation in validate(target, &value) {
+                assert!(!violation.keyword.is_empty());
+            }
+        }
+        let canonical = canonical_json(&value);
+        let reparsed: Value = serde_json::from_str(&canonical).expect("canonical JSON parses");
+        assert_eq!(canonical_json(&reparsed), canonical);
+        let migrated = migrate(&value);
+        assert_eq!(migrate(&migrated), migrated);
+        let diagnostics = match &value {
+            Value::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        };
+        let expected_edits: usize = diagnostics
+            .iter()
+            .filter_map(|diagnostic| diagnostic.get("fix"))
+            .filter_map(|fix| fix.get("edits"))
+            .filter_map(Value::as_array)
+            .map(Vec::len)
+            .sum();
+        let result = apply_fixes(&sources, &diagnostics, true);
+        assert!(result.applied + result.skipped <= expected_edits);
+        assert!(result.sources.contains_key("a.txt"));
+    }
 }

@@ -21,10 +21,12 @@ The crate is named `precono` and provides:
 - policy parsing and deterministic evaluation;
 - content-addressed diagnostic computations, baselines, attestations and
   profile digests;
-- export projections (SARIF, LSP, LSP code actions, OTLP);
+- export projections (SARIF, LSP, LSP code actions, OTLP) and SARIF 2.1.0
+  ingestion (`from_sarif`);
 - stream envelopes and JSONL helpers;
 - data-classification redaction and sink-restriction helpers;
-- the `precono` CLI and the `preconod` local stream aggregator.
+- the `precono` CLI, the `preconod` local stream aggregator, the
+  `precono-lsp` language server and the `precono-mcp` MCP server.
 
 The name comes from Latin *praeco* — herald.
 
@@ -33,12 +35,16 @@ The name comes from Latin *praeco* — herald.
 | Path | Purpose |
 |---|---|
 | `src/` | Engine crate: one module per type, `schema.rs` validation engine. |
-| `src/bin/precono.rs` | CLI: `validate`, `canonicalize`, `collect --merge`, `schema`, `version`. |
+| `src/bin/precono.rs` | CLI: `validate`, `canonicalize`, `collect --merge`, `schema`, `version`, `migrate`, `fix`. |
 | `src/bin/preconod.rs` | Local stream aggregator: JSONL envelopes to text/jsonl/sarif/otlp/otlp-http/otlp-proto sinks, with policy evaluation. |
+| `src/bin/precono_lsp.rs` | Reference LSP 3.18 server: pull/push diagnostics, incremental sync and quickfix code actions. |
+| `src/bin/precono_mcp.rs` | Stdio MCP server (2026-07-28 + legacy): schema validation, migration, fixes, agent context, CI outputs and schema resources. |
+| `Dockerfile.mcp` | OCI image for `precono-mcp` (`io.modelcontextprotocol.server.name` labelled). |
+| `server.json` | MCP Registry server manifest (OCI package). |
 | `precono-schema/` | Submodule: `precono/precono-schema` (JSON Schema, enums, dictionary, profiles). |
 | `testsuite/` | Submodule: `precono/precono-testsuite` (shared conformance vectors). |
 | `tests/conformance.rs` | Runs every vector in `testsuite/vectors/` against the engine. |
-| `tests/cli.rs`, `tests/preconod.rs` | Integration tests for the binaries. |
+| `tests/cli.rs`, `tests/preconod.rs`, `tests/lsp.rs`, `tests/mcp.rs` | Integration tests for the binaries. |
 
 ## Usage
 
@@ -290,19 +296,63 @@ and routes messages to sinks.
 
 ### Language server (`precono-lsp`)
 
-`precono-lsp` is a reference Language Server Protocol server over stdio
+`precono-lsp` is a reference Language Server Protocol 3.18 server over stdio
 (JSON-RPC 2.0 with `Content-Length` framing):
 
-- lifecycle: `initialize` (full document sync, `codeActionProvider`),
-  `shutdown`, `exit`;
-- `textDocument/didOpen`, `didChange`, `didClose`: validates the buffer using
-  the canonical CLI document-target detection and publishes
-  `textDocument/publishDiagnostics` (schema violations at 0:0 with
-  `<pointer> [<keyword>]`; invalid JSON and unknown documents likewise);
+- lifecycle: `initialize` (UTF-16 position encoding, incremental document
+  sync, quickfix `codeActionProvider`, `diagnosticProvider` with workspace
+  diagnostics), `shutdown`, `exit`;
+- `textDocument/didOpen`, `didChange` (full or incremental UTF-16 range
+  changes, multiple changes per notification), `didClose`: validates the
+  buffer using the canonical CLI document-target detection;
+- **pull diagnostics**: `textDocument/diagnostic` and `workspace/diagnostic`
+  return full reports with source-mapped ranges (JSON pointers resolved to
+  spans; parse errors at their line/column), `code` = schema keyword,
+  `codeDescription` linking to the schema reference and
+  `data: {pointer, keyword}`. Clients without pull support receive
+  `textDocument/publishDiagnostics` pushes on open/change/close;
 - `textDocument/codeAction`: returns `quickfix` code actions built from
-  `Diagnostic.fix.edits` as LSP `WorkspaceEdit` changes; artifact paths are
-  resolved relative to the open document and converted to `file://` URIs;
-  offset ranges are converted using the artifact file contents.
+  `Diagnostic.fix.edits` as LSP `WorkspaceEdit` changes, with `isPreferred`
+  for `safe` fixes; artifact paths are resolved relative to the open document
+  and converted to `file://` URIs.
+
+### MCP server (`precono-mcp`)
+
+`precono-mcp` is a stdio Model Context Protocol server for AI agents:
+
+- **MCP 2026-07-28** stateless requests: `server/discover`, per-request
+  `_meta["io.modelcontextprotocol/protocolVersion"]`, `resultType`,
+  `ttlMs`/`cacheScope` on cacheable results and `serverInfo` result metadata;
+  unsupported requested versions return JSON-RPC error `-32022`.
+- **Legacy clients**: `initialize` (protocol versions 2024-11-05 through
+  2025-11-25), `notifications/initialized` and `ping`.
+- **Tools** (deterministic order, JSON Schema 2020-12
+  input/output schemas, read-only annotations):
+  `precono_validate`, `precono_canonicalize`, `precono_migrate`,
+  `precono_fix`, `precono_agent_context`, `precono_negotiate_schema`,
+  `precono_profile_trust`, `precono_ci_format`, `precono_schema`.
+- **Resources**: `precono://schema/0.3/<target>` for every embedded schema,
+  vocabulary and manifest document (`resources/list`, `resources/read`,
+  `resources/templates/list`).
+
+Run it directly (`precono-mcp`), via `cargo install precono` or from the
+release archives, with `docker run -i --rm ghcr.io/precono/precono-mcp:latest`,
+or discover it in the MCP Registry as `io.github.precono/precono-mcp`
+(`server.json`). A typical MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "precono": {
+      "command": "precono-mcp"
+    }
+  }
+}
+```
+
+The Release workflow publishes `ghcr.io/precono/precono-mcp:<version>` and
+triggers `.github/workflows/mcp-registry.yml` to publish the registry entry
+with GitHub OIDC.
 
 ## Tests
 
@@ -317,14 +367,18 @@ cargo clippy --all-targets -- -D warnings
 
 ### Installation
 
-- **crates.io** — `cargo add precono`; `cargo install precono` (or `cargo binstall precono`) installs the `precono`, `preconod` and `precono-lsp` binaries.
+- **crates.io** — `cargo add precono`; `cargo install precono` (or `cargo binstall precono`) installs the `precono`, `preconod`, `precono-lsp` and `precono-mcp` binaries.
 - **Prebuilt archives** — every GitHub release attaches
   `precono-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`
-  and `x86_64-pc-windows-msvc`, each containing `precono`, `preconod` and
-  `precono-lsp`.
+  and `x86_64-pc-windows-msvc`, each containing `precono`, `preconod`,
+  `precono-lsp` and `precono-mcp`.
 - **Docker** — the Release workflow publishes `ghcr.io/precono/preconod`
-  (`:latest` and the version tag): `docker run --rm -i ghcr.io/precono/preconod:latest`.
+  (`:latest` and the version tag): `docker run --rm -i ghcr.io/precono/preconod:latest`,
+  and `ghcr.io/precono/precono-mcp` for the MCP server:
+  `docker run --rm -i ghcr.io/precono/precono-mcp:latest`.
+- **MCP Registry** — `io.github.precono/precono-mcp` (`server.json`), published
+  by `.github/workflows/mcp-registry.yml` after each release.
 - **GitHub Actions** — composite action in this repository (`action.yml`):
   `uses: precono/precono-rs@<tag>` with `files:` (space-separated files to
   validate) and optional `args:`; it downloads the matching release archive

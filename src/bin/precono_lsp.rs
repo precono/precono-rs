@@ -59,13 +59,17 @@ fn zero_range() -> Value {
     })
 }
 
-fn error_diagnostic(message: impl Into<String>, severity: u32) -> Value {
+fn error_diagnostic_at(message: impl Into<String>, severity: u32, range: Value) -> Value {
     json!({
-        "range": zero_range(),
+        "range": range,
         "severity": severity,
         "source": "precono",
         "message": message.into()
     })
+}
+
+fn error_diagnostic(message: impl Into<String>, severity: u32) -> Value {
+    error_diagnostic_at(message, severity, zero_range())
 }
 
 fn error_text(violation: &ValidationError) -> String {
@@ -80,15 +84,241 @@ fn error_text(violation: &ValidationError) -> String {
     }
 }
 
+fn line_bounds(text: &str, target_line: usize) -> Option<(usize, usize)> {
+    let mut line = 0usize;
+    let mut start = 0usize;
+    let mut iter = text.char_indices().peekable();
+    while let Some((index, character)) = iter.next() {
+        if character == '\n' || character == '\r' {
+            if line == target_line {
+                return Some((start, index));
+            }
+            if character == '\r' && matches!(iter.peek(), Some((_, '\n'))) {
+                iter.next();
+            }
+            line += 1;
+            start = iter
+                .peek()
+                .map(|(next_index, _)| *next_index)
+                .unwrap_or(text.len());
+        }
+    }
+    if line == target_line {
+        Some((start, text.len()))
+    } else {
+        None
+    }
+}
+
+fn position_to_offset(text: &str, line: usize, character: usize) -> Option<usize> {
+    let (start, end) = line_bounds(text, line)?;
+    let slice = &text[start..end];
+    let mut units = 0usize;
+    for (index, symbol) in slice.char_indices() {
+        if units >= character {
+            return Some(start + index);
+        }
+        let width = symbol.len_utf16();
+        if units + width > character {
+            return Some(start + index);
+        }
+        units += width;
+    }
+    Some(end)
+}
+
+fn offset_to_position(text: &str, offset: usize) -> Value {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let prefix = &text[..offset];
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count();
+    let line_start = prefix.rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let character = text[line_start..offset].encode_utf16().count();
+    json!({"line": line, "character": character})
+}
+
+fn escape_pointer(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
+struct SpanParser<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    spans: BTreeMap<String, (usize, usize)>,
+}
+
+impl<'a> SpanParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+            spans: BTreeMap::new(),
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_string(&mut self) -> bool {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return false;
+        }
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'\\' => self.pos += 2,
+                b'"' => {
+                    self.pos += 1;
+                    return true;
+                }
+                _ => self.pos += 1,
+            }
+        }
+        false
+    }
+
+    fn parse_value(&mut self, pointer: &str) -> bool {
+        self.skip_ws();
+        let start = self.pos;
+        let Some(&byte) = self.bytes.get(self.pos) else {
+            return false;
+        };
+        match byte {
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b'}') {
+                    self.pos += 1;
+                } else {
+                    loop {
+                        self.skip_ws();
+                        let key_start = self.pos;
+                        if !self.parse_string() {
+                            return false;
+                        }
+                        let raw_key = &self.text[key_start..self.pos];
+                        let key: String = match serde_json::from_str(raw_key) {
+                            Ok(key) => key,
+                            Err(_) => return false,
+                        };
+                        self.skip_ws();
+                        if self.bytes.get(self.pos) != Some(&b':') {
+                            return false;
+                        }
+                        self.pos += 1;
+                        let child = format!("{pointer}/{}", escape_pointer(&key));
+                        if !self.parse_value(&child) {
+                            return false;
+                        }
+                        self.skip_ws();
+                        match self.bytes.get(self.pos) {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.bytes.get(self.pos) == Some(&b']') {
+                    self.pos += 1;
+                } else {
+                    let mut index = 0usize;
+                    loop {
+                        let child = format!("{pointer}/{index}");
+                        if !self.parse_value(&child) {
+                            return false;
+                        }
+                        index += 1;
+                        self.skip_ws();
+                        match self.bytes.get(self.pos) {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+            }
+            b'"' => {
+                if !self.parse_string() {
+                    return false;
+                }
+            }
+            _ => {
+                while let Some(&next) = self.bytes.get(self.pos) {
+                    if matches!(next, b' ' | b'\n' | b'\r' | b'\t' | b',' | b']' | b'}') {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return false;
+                }
+            }
+        }
+        self.spans.insert(pointer.to_string(), (start, self.pos));
+        true
+    }
+}
+
+fn json_spans(text: &str) -> BTreeMap<String, (usize, usize)> {
+    let mut parser = SpanParser::new(text);
+    if parser.parse_value("") {
+        parser.spans
+    } else {
+        BTreeMap::new()
+    }
+}
+
+fn range_for_pointer(text: &str, spans: &BTreeMap<String, (usize, usize)>, pointer: &str) -> Value {
+    let mut key = pointer.to_string();
+    loop {
+        if let Some((start, end)) = spans.get(&key) {
+            return json!({
+                "start": offset_to_position(text, *start),
+                "end": offset_to_position(text, *end)
+            });
+        }
+        if key.is_empty() {
+            break;
+        }
+        match key.rfind('/') {
+            Some(index) => key.truncate(index),
+            None => key.clear(),
+        }
+    }
+    zero_range()
+}
+
+fn parse_error_diagnostic(error: &serde_json::Error) -> Value {
+    let line = error.line().saturating_sub(1) as u64;
+    let column = error.column().saturating_sub(1) as u64;
+    let range = json!({
+        "start": {"line": line, "character": column},
+        "end": {"line": line, "character": column}
+    });
+    error_diagnostic_at(format!("invalid JSON: {error}"), 1, range)
+}
+
 fn diagnostics_for_text(text: &str) -> (Vec<Value>, Option<Value>) {
     let value: Value = match serde_json::from_str(text) {
         Ok(value) => value,
-        Err(error) => {
-            return (
-                vec![error_diagnostic(format!("invalid JSON: {error}"), 1)],
-                None,
-            )
-        }
+        Err(error) => return (vec![parse_error_diagnostic(&error)], None),
     };
     let Some(target) = detect_document_target(&value) else {
         return (
@@ -96,12 +326,57 @@ fn diagnostics_for_text(text: &str) -> (Vec<Value>, Option<Value>) {
             None,
         );
     };
+    let spans = json_spans(text);
+    let schema_href = format!(
+        "https://www.precono.org/schema/#{}",
+        target.replace('_', "-")
+    );
     let violations = validate(target, &value);
     let diagnostics = violations
         .iter()
-        .map(|violation| error_diagnostic(error_text(violation), 1))
+        .map(|violation| {
+            let range = range_for_pointer(text, &spans, &violation.pointer);
+            json!({
+                "range": range,
+                "severity": 1,
+                "code": violation.keyword,
+                "codeDescription": {"href": schema_href},
+                "source": "precono",
+                "message": error_text(violation),
+                "data": {
+                    "pointer": violation.pointer,
+                    "keyword": violation.keyword
+                }
+            })
+        })
         .collect();
     (diagnostics, Some(value))
+}
+
+fn apply_content_changes(text: &str, changes: &[Value]) -> Option<String> {
+    let mut current = text.to_string();
+    for change in changes {
+        let object = change.as_object()?;
+        let new_text = object.get("text").and_then(Value::as_str)?;
+        match object.get("range") {
+            None | Some(Value::Null) => current = new_text.to_string(),
+            Some(range) => {
+                let start = range.get("start")?;
+                let end = range.get("end")?;
+                let start_line = start.get("line")?.as_u64()? as usize;
+                let start_character = start.get("character")?.as_u64()? as usize;
+                let end_line = end.get("line")?.as_u64()? as usize;
+                let end_character = end.get("character")?.as_u64()? as usize;
+                let start_offset = position_to_offset(&current, start_line, start_character)?;
+                let end_offset = position_to_offset(&current, end_line, end_character)?;
+                if start_offset > end_offset || end_offset > current.len() {
+                    return None;
+                }
+                current.replace_range(start_offset..end_offset, new_text);
+            }
+        }
+    }
+    Some(current)
 }
 
 fn percent_decode(text: &str) -> String {
@@ -260,13 +535,35 @@ fn code_actions(document_uri: &str, text: &str) -> Value {
         return Value::Array(Vec::new());
     };
     let documents = collect_artifact_documents(&payload, document_uri);
+    let safe_flags: Vec<bool> = payload
+        .get("diagnostics")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|diagnostic| {
+                    let fix = diagnostic.get("fix")?.as_object()?;
+                    let edits = fix.get("edits")?.as_array()?;
+                    let has_change = edits.iter().any(|edit| {
+                        edit.pointer("/location/artifact")
+                            .and_then(Value::as_str)
+                            .is_some()
+                            && edit.pointer("/location/range").is_some()
+                    });
+                    has_change
+                        .then(|| fix.get("applicability").and_then(Value::as_str) == Some("safe"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let actions = to_lsp_code_actions(&payload, &documents);
     let Value::Array(actions) = actions else {
         return Value::Array(Vec::new());
     };
     let converted: Vec<Value> = actions
         .into_iter()
-        .map(|action| {
+        .enumerate()
+        .map(|(index, action)| {
             let mut action = action;
             if let Some(changes) = action
                 .get_mut("edit")
@@ -279,6 +576,9 @@ fn code_actions(document_uri: &str, text: &str) -> Value {
                 }
                 *changes = mapped;
             }
+            if safe_flags.get(index) == Some(&true) {
+                action["isPreferred"] = Value::Bool(true);
+            }
             action
         })
         .collect();
@@ -288,6 +588,7 @@ fn code_actions(document_uri: &str, text: &str) -> Value {
 struct Server {
     documents: BTreeMap<String, String>,
     shutdown: bool,
+    pull_diagnostics: bool,
 }
 
 impl Server {
@@ -300,15 +601,36 @@ impl Server {
         let _ = send_message(out, &notification);
     }
 
+    fn document_text(&self, uri: &str) -> String {
+        if let Some(text) = self.documents.get(uri) {
+            return text.clone();
+        }
+        uri_to_path(uri)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default()
+    }
+
     fn handle(&mut self, out: &mut impl Write, message: &Value) -> bool {
         let method = message.get("method").and_then(Value::as_str);
         let id = message.get("id").cloned();
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
         match method {
             Some("initialize") => {
+                let pull = params
+                    .get("capabilities")
+                    .and_then(|capabilities| capabilities.get("textDocument"))
+                    .and_then(|text_document| text_document.get("diagnostic"))
+                    .is_some();
+                self.pull_diagnostics = pull;
                 let result = json!({
                     "capabilities": {
-                        "textDocumentSync": {"openClose": true, "change": 1},
-                        "codeActionProvider": true
+                        "positionEncoding": "utf-16",
+                        "textDocumentSync": {"openClose": true, "change": 2},
+                        "codeActionProvider": {"codeActionKinds": ["quickfix"]},
+                        "diagnosticProvider": {
+                            "interFileDependencies": false,
+                            "workspaceDiagnostics": true
+                        }
                     },
                     "serverInfo": {"name": "precono-lsp", "version": env!("CARGO_PKG_VERSION")}
                 });
@@ -321,7 +643,6 @@ impl Server {
             Some("exit") => return false,
             Some("initialized") | Some("$/cancelRequest") => {}
             Some("textDocument/didOpen") => {
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
                 let uri = params
                     .pointer("/textDocument/uri")
                     .and_then(Value::as_str)
@@ -333,46 +654,70 @@ impl Server {
                     .unwrap_or("")
                     .to_string();
                 self.documents.insert(uri.clone(), text.clone());
-                let (diagnostics, _) = diagnostics_for_text(&text);
-                self.publish(out, &uri, diagnostics);
+                if !self.pull_diagnostics {
+                    let (diagnostics, _) = diagnostics_for_text(&text);
+                    self.publish(out, &uri, diagnostics);
+                }
             }
             Some("textDocument/didChange") => {
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
                 let uri = params
                     .pointer("/textDocument/uri")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let text = params
-                    .pointer("/contentChanges")
+                let changes = params
+                    .get("contentChanges")
                     .and_then(Value::as_array)
-                    .and_then(|changes| changes.last())
-                    .and_then(|change| change.get("text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                self.documents.insert(uri.clone(), text.clone());
-                let (diagnostics, _) = diagnostics_for_text(&text);
-                self.publish(out, &uri, diagnostics);
+                    .cloned()
+                    .unwrap_or_default();
+                let current = self.documents.get(&uri).cloned().unwrap_or_default();
+                if let Some(updated) = apply_content_changes(&current, &changes) {
+                    self.documents.insert(uri.clone(), updated.clone());
+                    if !self.pull_diagnostics {
+                        let (diagnostics, _) = diagnostics_for_text(&updated);
+                        self.publish(out, &uri, diagnostics);
+                    }
+                }
             }
             Some("textDocument/didClose") => {
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
                 let uri = params
                     .pointer("/textDocument/uri")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
                 self.documents.remove(&uri);
-                self.publish(out, &uri, Vec::new());
+                if !self.pull_diagnostics {
+                    self.publish(out, &uri, Vec::new());
+                }
             }
-            Some("textDocument/codeAction") => {
-                let params = message.get("params").cloned().unwrap_or(Value::Null);
+            Some("textDocument/diagnostic") => {
                 let uri = params
                     .pointer("/textDocument/uri")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let text = self.documents.get(&uri).cloned().unwrap_or_default();
+                let text = self.document_text(&uri);
+                let (diagnostics, _) = diagnostics_for_text(&text);
+                respond(out, id, json!({"kind": "full", "items": diagnostics}));
+            }
+            Some("workspace/diagnostic") => {
+                let items: Vec<Value> = self
+                    .documents
+                    .iter()
+                    .map(|(uri, text)| {
+                        let (diagnostics, _) = diagnostics_for_text(text);
+                        json!({"uri": uri, "kind": "full", "items": diagnostics})
+                    })
+                    .collect();
+                respond(out, id, json!({"items": items}));
+            }
+            Some("textDocument/codeAction") => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let text = self.document_text(&uri);
                 respond(out, id, code_actions(&uri, &text));
             }
             Some(other) => {
@@ -451,6 +796,7 @@ fn main() {
     let mut server = Server {
         documents: BTreeMap::new(),
         shutdown: false,
+        pull_diagnostics: false,
     };
     while let Some(message) = read_message(&mut reader) {
         match message {

@@ -39,3 +39,7 @@ pkg-fmt = "tgz"
 [[bin]]
 name = "precono-lsp"
 path = "src/bin/precono_lsp.rs"
+
+[[bin]]
+name = "precono-mcp"
+path = "src/bin/precono_mcp.rs"

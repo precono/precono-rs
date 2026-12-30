@@ -9,7 +9,8 @@
 //!
 //! `text://`, `jsonl://`, `sarif://`, `otlp://` with target `stdout`,
 //! `stderr` or a file path (default `text://stdout`), or an OTLP/HTTP
-//! receiver at `otlp-http://HOST:PORT[/path]`.
+//! receiver at `otlp-http://HOST:PORT[/path]` (JSON) or
+//! `otlp-proto://HOST:PORT[/path]` (protobuf).
 
 #[path = "../cli_support.rs"]
 mod cli_support;
@@ -20,7 +21,7 @@ use cli_support::{
 };
 use precono::datetime::now_utc_rfc3339;
 use precono::{
-    canonical_json, content_key, evaluate_policy, parse_policy, to_otlp, to_sarif,
+    canonical_json, content_key, evaluate_policy, otlp_protobuf, parse_policy, to_otlp, to_sarif,
     validate_with_registry_strict, Diagnostic, Diagnostics, Message, Policy, Severity,
     StreamEnvelope, ValidationError,
 };
@@ -51,8 +52,9 @@ Options:
   --strict-errors    Exit 1 when registry validation reports violations
   --dedupe           Drop repeated diagnostics/log events and report counts
   --sink URI         Output sink: text://, jsonl://, sarif:// or otlp:// with
-                     target stdout, stderr or a file path, or
-                     otlp-http://HOST:PORT[/path] (default /v1/logs)
+                     target stdout, stderr or a file path, otlp-http://HOST:PORT
+                     [/path] (OTLP/HTTP JSON, default /v1/logs) or
+                     otlp-proto://HOST:PORT[/path] (OTLP/HTTP protobuf)
                      (repeatable; default text://stdout)
   -h, --help         Show this help
 "
@@ -196,7 +198,12 @@ impl SinkState {
                 }
             }
             SinkTarget::Http { authority, path } => {
-                if let Err(error) = post_otlp_http(authority, path, bytes) {
+                let content_type = if self.spec.format == SinkFormat::OtlpProto {
+                    "application/x-protobuf"
+                } else {
+                    "application/json"
+                };
+                if let Err(error) = post_otlp_http(authority, path, bytes, content_type) {
                     eprintln!("preconod: {error}");
                     self.failed = true;
                 }
@@ -216,7 +223,7 @@ impl SinkState {
                 self.text.push_str(&canonical_json(&message.to_value()));
                 self.text.push('\n');
             }
-            SinkFormat::Sarif | SinkFormat::Otlp | SinkFormat::OtlpHttp => {
+            SinkFormat::Sarif | SinkFormat::Otlp | SinkFormat::OtlpHttp | SinkFormat::OtlpProto => {
                 self.diagnostics.extend(message_diagnostics(message));
             }
         }
@@ -245,11 +252,21 @@ impl SinkState {
                 text.push('\n');
                 self.write_target(text.as_bytes(), true);
             }
+            SinkFormat::OtlpProto => {
+                let payload = diagnostics_payload(&self.diagnostics);
+                let body = otlp_protobuf(&payload);
+                self.write_target(&body, true);
+            }
         }
     }
 }
 
-fn post_otlp_http(authority: &str, path: &str, body: &[u8]) -> Result<(), String> {
+fn post_otlp_http(
+    authority: &str,
+    path: &str,
+    body: &[u8],
+    content_type: &str,
+) -> Result<(), String> {
     let address = authority
         .to_socket_addrs()
         .map_err(|error| format!("cannot resolve {authority}: {error}"))?
@@ -260,7 +277,7 @@ fn post_otlp_http(authority: &str, path: &str, body: &[u8]) -> Result<(), String
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream

@@ -112,6 +112,8 @@ pub enum SinkFormat {
     Sarif,
     Otlp,
     OtlpHttp,
+    /// OTLP/HTTP with a protobuf `ExportLogsServiceRequest` body.
+    OtlpProto,
 }
 
 /// Where a sink writes.
@@ -135,7 +137,7 @@ pub struct SinkSpec {
     pub uri: String,
 }
 
-fn parse_http_sink(uri: &str, rest: &str) -> Result<SinkSpec, String> {
+fn parse_http_sink(uri: &str, rest: &str, format: SinkFormat) -> Result<SinkSpec, String> {
     if rest.is_empty() {
         return Err(format!("sink URI has no target: {uri}"));
     }
@@ -146,7 +148,7 @@ fn parse_http_sink(uri: &str, rest: &str) -> Result<SinkSpec, String> {
     };
     validate_http_authority(authority, uri)?;
     Ok(SinkSpec {
-        format: SinkFormat::OtlpHttp,
+        format,
         target: SinkTarget::Http {
             authority: authority.to_string(),
             path,
@@ -183,14 +185,17 @@ fn validate_http_authority(authority: &str, uri: &str) -> Result<(), String> {
 }
 
 /// Parse a sink URI: `text://`, `jsonl://`, `sarif://` or `otlp://` with a
-/// target of `stdout`, `stderr` or a file path, or
-/// `otlp-http://HOST:PORT[/path]` (default path `/v1/logs`).
+/// target of `stdout`, `stderr` or a file path, `otlp-http://HOST:PORT[/path]`
+/// (OTLP/HTTP JSON, default path `/v1/logs`) or `otlp-proto://HOST:PORT[/path]`
+/// (OTLP/HTTP protobuf).
 pub fn parse_sink(uri: &str) -> Result<SinkSpec, String> {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Err(format!("invalid sink URI: {uri}"));
     };
-    if scheme == "otlp-http" {
-        return parse_http_sink(uri, rest);
+    match scheme {
+        "otlp-http" => return parse_http_sink(uri, rest, SinkFormat::OtlpHttp),
+        "otlp-proto" => return parse_http_sink(uri, rest, SinkFormat::OtlpProto),
+        _ => {}
     }
     let format = match scheme {
         "text" => SinkFormat::Text,
@@ -217,8 +222,8 @@ pub fn parse_sink(uri: &str) -> Result<SinkSpec, String> {
 /// `jsonl`, `sarif` or `otlp`.
 pub fn parse_route_sink(uri: &str) -> Result<SinkSpec, String> {
     if let Some(scheme) = uri.strip_suffix("://") {
-        if scheme == "otlp-http" {
-            return Err(format!("otlp-http sink URI requires HOST:PORT: {uri}"));
+        if scheme == "otlp-http" || scheme == "otlp-proto" {
+            return Err(format!("{scheme} sink URI requires HOST:PORT: {uri}"));
         }
         let format = match scheme {
             "text" => SinkFormat::Text,

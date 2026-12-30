@@ -4,11 +4,12 @@ use precono::projections::Documents;
 use precono::{
     apply_fixes, apply_policy, attestation, content_key, correlation_id_from_env, decode_stream,
     describe_profile, encode_stream, escalate_multiplicity, evaluate_policy, filter_by_artifacts,
-    migrate, negotiate_schema, parse_policy, profile_digest, profile_trust, sink_from_env,
-    to_agent_context, to_checkstyle, to_codeclimate, to_github_annotations, to_junit, to_lsp,
-    to_lsp_code_actions, to_otlp, to_sarif, validate, validate_profile, validate_with_registry,
-    validate_with_registry_strict, Applicability, Baseline, Channel, Classification, Diagnostic,
-    Diagnostics, Level, Location, LogEvent, Provenance, Registry, Severity, Status, StreamEnvelope,
+    from_sarif, migrate, negotiate_schema, parse_policy, profile_digest, profile_trust,
+    sink_from_env, to_agent_context, to_checkstyle, to_codeclimate, to_github_annotations,
+    to_junit, to_lsp, to_lsp_code_actions, to_otlp, to_sarif, validate, validate_profile,
+    validate_with_registry, validate_with_registry_strict, Applicability, Baseline, Channel,
+    Classification, Diagnostic, Diagnostics, Level, Location, LogEvent, Provenance, Registry,
+    Severity, Status, StreamEnvelope,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -142,6 +143,7 @@ fn manifest_files_are_all_covered_by_vector_tests() {
         "agent",
         "migrate",
         "ci_outputs",
+        "sarif_import",
     ];
     let mut actual: Vec<&str> = files.keys().map(String::as_str).collect();
     actual.sort_unstable();
@@ -749,5 +751,14 @@ fn ci_outputs_cases() {
             other => panic!("{id}: unknown ci output operation {other}"),
         };
         assert_eq!(&Value::String(actual), &case["output"], "{id}");
+    }
+}
+
+#[test]
+fn sarif_import_cases() {
+    let doc = load("vectors/sarif_import.json");
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        assert_eq!(&from_sarif(&case["input"]), &case["output"], "{id}");
     }
 }

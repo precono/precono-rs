@@ -42,7 +42,12 @@ Options:
   --profile FILE     Profile fragment JSON file (repeatable)
   --registry FILE    Profile-registry JSON file (repeatable)
   --policy FILE      Policy JSON file: filter, escalation, suppression,
-                     sampling, routing and budget (invalid files exit 2)
+                     sampling, routing and budget (invalid files exit 2;
+                     re-read automatically when the file changes)
+  --dry-run          Evaluate policy and count decisions without writing sinks
+  --explain          Print one policy decision line per message on stderr
+  --metrics-json FILE
+                     Write a final JSON metrics summary to FILE
   --strict-errors    Exit 1 when registry validation reports violations
   --dedupe           Drop repeated diagnostics/log events and report counts
   --sink URI         Output sink: text://, jsonl://, sarif:// or otlp:// with
@@ -62,6 +67,9 @@ struct Options {
     policy_path: Option<String>,
     strict_errors: bool,
     dedupe: bool,
+    dry_run: bool,
+    explain: bool,
+    metrics_path: Option<String>,
     sinks: Vec<SinkSpec>,
 }
 
@@ -81,6 +89,9 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, (i32, String)> {
         policy_path: None,
         strict_errors: false,
         dedupe: false,
+        dry_run: false,
+        explain: false,
+        metrics_path: None,
         sinks: Vec::new(),
     };
     let mut index = 0;
@@ -108,6 +119,11 @@ fn parse_args(args: &[String]) -> Result<Option<Options>, (i32, String)> {
             }
             "--strict-errors" => options.strict_errors = true,
             "--dedupe" => options.dedupe = true,
+            "--dry-run" => options.dry_run = true,
+            "--explain" => options.explain = true,
+            "--metrics-json" => {
+                options.metrics_path = Some(take_value(args, &mut index, "--metrics-json")?)
+            }
             "-h" | "--help" => {
                 print!("{}", usage());
                 return Ok(None);
@@ -139,9 +155,9 @@ struct SinkState {
 }
 
 impl SinkState {
-    fn open(spec: SinkSpec) -> Result<Self, String> {
+    fn open(spec: SinkSpec, dry_run: bool) -> Result<Self, String> {
         let file = match &spec.target {
-            SinkTarget::File(path) => Some(
+            SinkTarget::File(path) if !dry_run => Some(
                 File::create(path)
                     .map_err(|error| format!("cannot open sink file {path}: {error}"))?,
             ),
@@ -333,6 +349,8 @@ struct Aggregator {
     dedupe: bool,
     sinks: Vec<SinkState>,
     policy: Option<Policy>,
+    policy_path: Option<String>,
+    policy_last_text: Option<String>,
     policy_sinks: Vec<(String, SinkState)>,
     policy_emitted: u64,
     policy_dropped: u64,
@@ -340,8 +358,11 @@ struct Aggregator {
     seen: BTreeSet<String>,
     kept: u64,
     dropped: u64,
+    received: u64,
     registry_violations: bool,
     input_errors: u64,
+    dry_run: bool,
+    explain: bool,
 }
 
 impl Aggregator {
@@ -392,11 +413,70 @@ impl Aggregator {
         }
     }
 
+    fn sync_policy_sinks(&mut self) {
+        let mut wanted: Vec<String> = Vec::new();
+        if let Some(policy) = &self.policy {
+            if let Some(routing) = &policy.routing {
+                for rule in &routing.rules {
+                    if !wanted.contains(&rule.sink) {
+                        wanted.push(rule.sink.clone());
+                    }
+                }
+            }
+        }
+        self.policy_sinks.retain(|(uri, _)| wanted.contains(uri));
+        for uri in wanted {
+            if self
+                .policy_sinks
+                .iter()
+                .any(|(existing, _)| existing == &uri)
+            {
+                continue;
+            }
+            match parse_route_sink(&uri).and_then(|spec| SinkState::open(spec, self.dry_run)) {
+                Ok(state) => self.policy_sinks.push((uri, state)),
+                Err(message) => eprintln!("preconod: {message}"),
+            }
+        }
+    }
+
+    fn maybe_reload_policy(&mut self) {
+        let Some(path) = self.policy_path.clone() else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        if self.policy_last_text.as_deref() == Some(text.as_str()) {
+            return;
+        }
+        self.policy_last_text = Some(text.clone());
+        let parsed = match serde_json::from_str::<Value>(&text) {
+            Ok(value) => parse_policy(&value),
+            Err(error) => {
+                eprintln!("preconod: policy: reload failed for {path}: invalid JSON: {error}");
+                return;
+            }
+        };
+        match parsed {
+            Ok(policy) => {
+                self.policy = Some(policy);
+                self.sync_policy_sinks();
+                eprintln!("preconod: policy: reloaded {path}");
+            }
+            Err(errors) => {
+                eprintln!("preconod: policy: reload failed for {path}: {errors}");
+            }
+        }
+    }
+
     fn process_line(&mut self, line: &str, source: &str) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return;
         }
+        self.received += 1;
+        self.maybe_reload_policy();
         let value: Value = match serde_json::from_str(trimmed) {
             Ok(value) => value,
             Err(error) => {
@@ -416,26 +496,48 @@ impl Aggregator {
         self.validate_message(&envelope.message);
         let mut message = envelope.message.clone();
         let mut routed_sinks: Option<Vec<String>> = None;
-        if let Some(policy) = &self.policy {
+        if let Some(policy) = self.policy.clone() {
             let now = envelope.timestamp.clone().unwrap_or_else(now_utc_rfc3339);
-            let decision = evaluate_policy(policy, &message.to_value(), &now);
+            let decision = evaluate_policy(&policy, &message.to_value(), &now);
+            let label = message_label(&message);
             if let Some(severity) = decision.severity.as_deref() {
                 message = apply_escalated_severity(message, severity);
             }
             if !decision.emit {
-                let reason = decision.reason.unwrap_or_else(|| "dropped".to_string());
-                *self.policy_reasons.entry(reason).or_insert(0) += 1;
+                let reason = decision
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "dropped".to_string());
+                *self.policy_reasons.entry(reason.clone()).or_insert(0) += 1;
                 self.policy_dropped += 1;
+                if self.explain {
+                    eprintln!("preconod: explain: {label} drop reason={reason}");
+                }
                 return;
             }
             if let Some(max) = policy.budget {
                 if self.policy_emitted >= max {
                     *self.policy_reasons.entry("budget".to_string()).or_insert(0) += 1;
                     self.policy_dropped += 1;
+                    if self.explain {
+                        eprintln!("preconod: explain: {label} drop reason=budget");
+                    }
                     return;
                 }
             }
             self.policy_emitted += 1;
+            if self.explain {
+                let sinks = if decision.sinks.is_empty() {
+                    "-".to_string()
+                } else {
+                    decision.sinks.join(",")
+                };
+                let reason = decision.reason.clone().unwrap_or_else(|| "-".to_string());
+                let severity = decision.severity.clone().unwrap_or_else(|| "-".to_string());
+                eprintln!(
+                    "preconod: explain: {label} emit reason={reason} sinks={sinks} severity={severity}"
+                );
+            }
             if !decision.sinks.is_empty() {
                 routed_sinks = Some(decision.sinks);
             }
@@ -449,6 +551,9 @@ impl Aggregator {
             }
         }
         self.kept += 1;
+        if self.dry_run {
+            return;
+        }
         if let Some(uris) = routed_sinks {
             for (uri, sink) in &mut self.policy_sinks {
                 if uris.iter().any(|wanted| wanted == uri) {
@@ -499,6 +604,29 @@ impl Aggregator {
         }
     }
 
+    fn metrics_value(&self) -> Value {
+        let sink_errors = self
+            .sinks
+            .iter()
+            .chain(self.policy_sinks.iter().map(|(_, sink)| sink))
+            .filter(|sink| sink.failed)
+            .count();
+        serde_json::json!({
+            "received": self.received,
+            "emitted": self.kept,
+            "dropped": self.policy_dropped + self.dropped,
+            "by_reason": self.policy_reasons,
+            "input_errors": self.input_errors,
+            "sink_errors": sink_errors
+        })
+    }
+
+    fn write_metrics(&self, path: &str) -> Result<(), String> {
+        let mut text = canonical_json(&self.metrics_value());
+        text.push('\n');
+        std::fs::write(path, text).map_err(|error| format!("cannot write metrics {path}: {error}"))
+    }
+
     fn exit_code(&self) -> i32 {
         if self.input_errors > 0 {
             return 1;
@@ -512,6 +640,15 @@ impl Aggregator {
             return 1;
         }
         EXIT_OK
+    }
+}
+
+fn message_label(message: &Message) -> String {
+    match message {
+        Message::Diagnostic(diagnostic) => diagnostic.code.clone(),
+        Message::Channel(channel) => channel.name.clone(),
+        Message::LogEvent(event) => event.channel.clone(),
+        Message::Diagnostics(_) => "diagnostics".to_string(),
     }
 }
 
@@ -565,7 +702,7 @@ fn run(args: &[String]) -> i32 {
 
     let mut sinks = Vec::new();
     for spec in options.sinks {
-        match SinkState::open(spec) {
+        match SinkState::open(spec, options.dry_run) {
             Ok(sink) => sinks.push(sink),
             Err(message) => {
                 eprintln!("preconod: {message}");
@@ -574,6 +711,7 @@ fn run(args: &[String]) -> i32 {
         }
     }
 
+    let mut initial_policy_text: Option<String> = None;
     let policy = match &options.policy_path {
         Some(path) => {
             let text = match read_file(path) {
@@ -583,6 +721,7 @@ fn run(args: &[String]) -> i32 {
                     return EXIT_USAGE;
                 }
             };
+            initial_policy_text = Some(text.clone());
             let value: Value = match serde_json::from_str(&text) {
                 Ok(value) => value,
                 Err(error) => {
@@ -625,7 +764,7 @@ fn run(args: &[String]) -> i32 {
                         return EXIT_USAGE;
                     }
                 };
-                match SinkState::open(spec) {
+                match SinkState::open(spec, options.dry_run) {
                     Ok(state) => policy_sinks.push((rule.sink.clone(), state)),
                     Err(message) => {
                         eprintln!("preconod: {message}");
@@ -642,6 +781,8 @@ fn run(args: &[String]) -> i32 {
         dedupe: options.dedupe,
         sinks,
         policy,
+        policy_path: options.policy_path.clone(),
+        policy_last_text: initial_policy_text,
         policy_sinks,
         policy_emitted: 0,
         policy_dropped: 0,
@@ -649,8 +790,11 @@ fn run(args: &[String]) -> i32 {
         seen: BTreeSet::new(),
         kept: 0,
         dropped: 0,
+        received: 0,
         registry_violations: false,
         input_errors,
+        dry_run: options.dry_run,
+        explain: options.explain,
     };
 
     if let Some(socket) = &options.listen {
@@ -683,6 +827,12 @@ fn run(args: &[String]) -> i32 {
     aggregator.flush();
     aggregator.report_dedupe();
     aggregator.report_policy();
+    if let Some(path) = &options.metrics_path {
+        if let Err(message) = aggregator.write_metrics(path) {
+            eprintln!("preconod: {message}");
+            return EXIT_USAGE;
+        }
+    }
     aggregator.exit_code()
 }
 

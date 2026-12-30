@@ -264,7 +264,16 @@ and routes messages to sinks.
   expiring suppressions, deterministic sampling, routing to the sinks named in
   the policy `routing` rules, and a run-wide `budget.max`. Dropped messages are
   counted in the stderr summary
-  `preconod: policy: <emitted> emitted, <dropped> dropped (...)`.
+  `preconod: policy: <emitted> emitted, <dropped> dropped (...)`. The file is
+  re-read automatically when its contents change; an invalid reload reports
+  `preconod: policy: reload failed` on stderr and keeps the last valid policy.
+- `--dry-run` — evaluate policy/dedupe and report counts without writing to
+  sinks (sink files are not opened or truncated).
+- `--explain` — print one deterministic decision line per message on stderr:
+  `preconod: explain: <label> drop reason=<reason>` or
+  `preconod: explain: <label> emit reason=<reason> sinks=<s1,s2|- > severity=<severity|->`.
+- `--metrics-json FILE` — write a final JSON summary
+  (`received`, `emitted`, `dropped`, `by_reason`, `input_errors`, `sink_errors`).
 - `--sink URI` (repeatable) — `text://`, `jsonl://`, `sarif://`, `otlp://`
   with target `stdout`, `stderr` or a file path, or
   `otlp-http://HOST:PORT[/path]` (default path `/v1/logs`), which POSTs OTLP

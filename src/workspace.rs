@@ -109,7 +109,8 @@ mod tests {
 
     #[test]
     fn rejects_parent_traversal() {
-        let error = resolve_artifact(Path::new("/tmp"), "../etc/passwd").unwrap_err();
+        let root = std::env::temp_dir();
+        let error = resolve_artifact(&root, "../etc/passwd").unwrap_err();
         assert!(error.contains("escapes"), "{error}");
     }
 }

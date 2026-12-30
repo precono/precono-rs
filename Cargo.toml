@@ -18,6 +18,7 @@ include = [
   "testsuite/vectors/*.json",
   "testsuite/manifest.json",
   "precono-schema/schema/*.json",
+  "precono-schema/profiles/*.json",
   "precono-schema/manifest.json",
   "Cargo.toml",
   "Cargo.lock",

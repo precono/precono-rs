@@ -1,0 +1,19 @@
+name: "Precono validate"
+description: "Validate Precono diagnostics JSON documents with the precono CLI"
+inputs:
+  files:
+    description: "Space-separated list of files to validate"
+    required: true
+  args:
+    description: "Additional arguments passed to precono validate (for example --profile FILE --registry FILE --strict)"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - name: Validate with precono
+      shell: bash
+      env:
+        PRECONO_FILES: ${{ inputs.files }}
+        PRECONO_ARGS: ${{ inputs.args }}
+      run: '"$GITHUB_ACTION_PATH/scripts/action-run.sh"'

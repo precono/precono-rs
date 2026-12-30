@@ -1,0 +1,6 @@
+- id: precono-validate
+  name: precono validate
+  description: Validate Precono JSON documents against the Precono schema
+  entry: precono validate
+  language: system
+  files: \.json$

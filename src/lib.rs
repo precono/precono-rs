@@ -35,19 +35,24 @@
 // tests, by this crate) to refer to the crate as `::precono`.
 extern crate self as precono;
 
+pub mod agent;
 pub mod canonical;
 pub mod channel;
+pub mod ci_outputs;
 pub mod classification;
 pub mod datetime;
 pub mod derived;
 pub mod diagnostic;
 pub mod diagnostics;
 pub mod error;
+pub mod federation;
 pub mod fix;
+pub mod fixes;
 pub mod jsonl;
 pub mod level;
 pub mod location;
 pub mod log_event;
+pub mod migrate;
 pub mod policy;
 pub mod position;
 pub mod projections;
@@ -62,8 +67,10 @@ pub mod status;
 pub mod stream;
 pub mod stream_envelope;
 
+pub use agent::to_agent_context;
 pub use canonical::canonical_json;
 pub use channel::Channel;
+pub use ci_outputs::{to_checkstyle, to_codeclimate, to_github_annotations, to_junit};
 pub use classification::{Applicability, Classification};
 pub use derived::{
     attestation, content_key, escalate_multiplicity, filter_by_artifacts, profile_digest, Baseline,
@@ -72,10 +79,13 @@ pub use derived::{
 pub use diagnostic::Diagnostic;
 pub use diagnostics::Diagnostics;
 pub use error::{ValidationError, ValidationErrors};
+pub use federation::{negotiate_schema, profile_trust, ProfileTrust};
 pub use fix::{Fix, FixEdit};
+pub use fixes::{apply_fixes, FixApplyResult};
 pub use level::Level;
 pub use location::Location;
 pub use log_event::LogEvent;
+pub use migrate::migrate;
 pub use policy::{
     apply_policy, evaluate_policy, parse_filter, parse_policy, parse_routing, Decision, Filter,
     Policy, Routing, Selector,

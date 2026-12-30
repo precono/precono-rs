@@ -2,12 +2,13 @@
 
 use precono::projections::Documents;
 use precono::{
-    apply_policy, attestation, content_key, correlation_id_from_env, decode_stream,
+    apply_fixes, apply_policy, attestation, content_key, correlation_id_from_env, decode_stream,
     describe_profile, encode_stream, escalate_multiplicity, evaluate_policy, filter_by_artifacts,
-    parse_policy, profile_digest, sink_from_env, to_lsp, to_lsp_code_actions, to_otlp, to_sarif,
-    validate, validate_profile, validate_with_registry, validate_with_registry_strict,
-    Applicability, Baseline, Channel, Classification, Diagnostic, Diagnostics, Level, Location,
-    LogEvent, Provenance, Registry, Severity, Status, StreamEnvelope,
+    migrate, negotiate_schema, parse_policy, profile_digest, profile_trust, sink_from_env,
+    to_agent_context, to_checkstyle, to_codeclimate, to_github_annotations, to_junit, to_lsp,
+    to_lsp_code_actions, to_otlp, to_sarif, validate, validate_profile, validate_with_registry,
+    validate_with_registry_strict, Applicability, Baseline, Channel, Classification, Diagnostic,
+    Diagnostics, Level, Location, LogEvent, Provenance, Registry, Severity, Status, StreamEnvelope,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -136,6 +137,11 @@ fn manifest_files_are_all_covered_by_vector_tests() {
         "derived",
         "policy",
         "stream",
+        "federation",
+        "fixes",
+        "agent",
+        "migrate",
+        "ci_outputs",
     ];
     let mut actual: Vec<&str> = files.keys().map(String::as_str).collect();
     actual.sort_unstable();
@@ -639,4 +645,109 @@ fn registry_aggregates_profiles() {
         }),
     );
     assert!(violations.is_empty(), "{violations:?}");
+}
+
+fn string_array(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .expect("string array")
+        .iter()
+        .map(|item| item.as_str().expect("string item").to_string())
+        .collect()
+}
+
+fn string_map(value: &Value) -> BTreeMap<String, String> {
+    value
+        .as_object()
+        .expect("string map")
+        .iter()
+        .map(|(key, item)| {
+            (
+                key.clone(),
+                item.as_str().expect("string value").to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn federation_cases() {
+    let doc = load("vectors/federation.json");
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        match case["operation"].as_str().unwrap() {
+            "negotiate_schema" => {
+                let offered = string_array(&case["offered"]);
+                let supported = string_array(&case["supported"]);
+                let actual = match negotiate_schema(&offered, &supported) {
+                    Some(version) => Value::String(version),
+                    None => Value::Null,
+                };
+                assert_eq!(&actual, &case["output"], "{id}");
+            }
+            "profile_trust" => {
+                let trusted = string_map(&case["trusted_keys"]);
+                let revoked = string_array(&case["revoked_keyids"]);
+                let status = profile_trust(&case["profile"], &trusted, &revoked);
+                assert_eq!(status.as_str(), case["output"].as_str().unwrap(), "{id}");
+            }
+            other => panic!("{id}: unknown federation operation {other}"),
+        }
+    }
+}
+
+#[test]
+fn fixes_cases() {
+    let doc = load("vectors/fixes.json");
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let sources = string_map(&case["sources"]);
+        let diagnostics = case["diagnostics"].as_array().expect("diagnostics array");
+        let unsafe_edits = case.get("unsafe").and_then(Value::as_bool).unwrap_or(false);
+        let result = apply_fixes(&sources, diagnostics, unsafe_edits);
+        let actual = json!({
+            "sources": result.sources,
+            "applied": result.applied,
+            "skipped": result.skipped
+        });
+        assert_eq!(&actual, &case["output"], "{id}");
+    }
+}
+
+#[test]
+fn agent_cases() {
+    let doc = load("vectors/agent.json");
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let diagnostics = case["diagnostics"].as_array().expect("diagnostics array");
+        let budget = case["budget"].as_u64();
+        let actual = to_agent_context(diagnostics, budget);
+        assert_eq!(&Value::String(actual), &case["output"], "{id}");
+    }
+}
+
+#[test]
+fn migrate_cases() {
+    let doc = load("vectors/migrate.json");
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        assert_eq!(&migrate(&case["input"]), &case["output"], "{id}");
+    }
+}
+
+#[test]
+fn ci_outputs_cases() {
+    let doc = load("vectors/ci_outputs.json");
+    for case in doc["cases"].as_array().unwrap() {
+        let id = case["id"].as_str().unwrap();
+        let diagnostics = case["diagnostics"].as_array().expect("diagnostics array");
+        let actual = match case["operation"].as_str().unwrap() {
+            "github_annotations" => to_github_annotations(diagnostics),
+            "junit" => to_junit(diagnostics),
+            "checkstyle" => to_checkstyle(diagnostics),
+            "codeclimate" => to_codeclimate(diagnostics),
+            other => panic!("{id}: unknown ci output operation {other}"),
+        };
+        assert_eq!(&Value::String(actual), &case["output"], "{id}");
+    }
 }

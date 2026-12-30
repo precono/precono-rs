@@ -705,3 +705,66 @@ fn validate_dispatches_provenance_policy_and_partial_messages() {
         stderr(&output)
     );
 }
+
+#[test]
+fn migrate_command_migrates_documents() {
+    let dir = TempDir::new("migrate");
+    let old = dir.write(
+        "old.json",
+        r#"{"schema_version":"0.1.0","code":"ACME_PARSE_ERROR","severity":"error","message":"m","source":"acme","location":{"document":"sources/a.adoc","line":42,"column":3}}"#,
+    );
+    let old_path = path_str(&old);
+    let output = run_strs(&["migrate", &old_path]);
+    assert_eq!(
+        code(&output),
+        0,
+        "stdout: {} stderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let migrated: Value = serde_json::from_str(&stdout(&output)).expect("migrated JSON");
+    assert_eq!(migrated["schema_version"], "0.3.0");
+    assert_eq!(migrated["location"]["artifact"], "sources/a.adoc");
+    assert_eq!(migrated["location"]["range"]["start"]["line"], 42);
+    assert_eq!(migrated["location"]["range"]["end"]["column"], 3);
+    assert!(migrated["location"].get("document").is_none());
+
+    let bad = dir.write("bad.json", "{not json");
+    let bad_path = path_str(&bad);
+    assert_eq!(code(&run_strs(&["migrate", &bad_path])), 1);
+    assert_eq!(code(&run_strs(&["migrate"])), 2);
+}
+
+#[test]
+fn fix_command_applies_edits() {
+    let dir = TempDir::new("fix");
+    let diagnostics = dir.write(
+        "diagnostics.json",
+        r#"{"diagnostics":[{"code":"ACME_FIX","severity":"error","message":"m","source":"acme","fix":{"applicability":"safe","edits":[{"location":{"artifact":"PLACEHOLDER","range":{"start":{"offset":0},"end":{"offset":5}}},"replacement":"goodbye"}]}}]}"#,
+    );
+    let artifact = dir.write("a.txt", "hello world");
+    let artifact_key = path_str(&artifact);
+    let diagnostics_text = fs::read_to_string(&diagnostics)
+        .expect("read diagnostics")
+        .replace("PLACEHOLDER", &artifact_key);
+    fs::write(&diagnostics, diagnostics_text).expect("write diagnostics");
+    let diagnostics_key = path_str(&diagnostics);
+
+    let output = run_strs(&["fix", &diagnostics_key, &artifact_key]);
+    assert_eq!(
+        code(&output),
+        0,
+        "stdout: {} stderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let result: Value = serde_json::from_str(&stdout(&output)).expect("fix result JSON");
+    assert_eq!(result["applied"], 1);
+    assert_eq!(result["skipped"], 0);
+    assert_eq!(result["sources"][&artifact_key], "goodbye world");
+    assert_eq!(fs::read_to_string(&artifact).unwrap(), "hello world");
+
+    let output = run_strs(&["fix", "--in-place", &diagnostics_key, &artifact_key]);
+    assert_eq!(code(&output), 0);
+    assert_eq!(fs::read_to_string(&artifact).unwrap(), "goodbye world");
+}

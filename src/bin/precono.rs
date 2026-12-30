@@ -39,6 +39,8 @@ Commands:
   collect       Collect Diagnostic messages into one Diagnostics payload
   schema        List or print embedded schema, vocabulary and manifest JSON
   version       Show the precono version
+  migrate       Migrate a schema 0.1/0.2 document to schema 0.3.0
+  fix           Apply machine-applicable fix edits to source files
 
 Options:
   -h, --help     Show this help
@@ -63,6 +65,8 @@ fn run(args: &[String]) -> i32 {
         Some("canonicalize") => run_canonicalize(&args[1..]),
         Some("collect") => run_collect(&args[1..]),
         Some("schema") => run_schema(&args[1..]),
+        Some("migrate") => run_migrate(&args[1..]),
+        Some("fix") => run_fix(&args[1..]),
         Some(other) => {
             eprintln!("precono: unknown command: {other}");
             eprint!("{}", usage());
@@ -115,6 +119,154 @@ fn run_schema(args: &[String]) -> i32 {
             EXIT_USAGE
         }
     }
+}
+
+fn migrate_usage() -> String {
+    "Usage: precono migrate FILE
+
+Migrate a schema 0.1/0.2 JSON document to schema 0.3.0 and print its
+canonical JSON to stdout.
+
+Options:
+  -h, --help       Show this help
+"
+    .to_string()
+}
+
+fn run_migrate(args: &[String]) -> i32 {
+    match args {
+        [arg] if arg.as_str() == "-h" || arg.as_str() == "--help" => {
+            print!("{}", migrate_usage());
+            EXIT_OK
+        }
+        [path] if !path.starts_with('-') => {
+            let text = match read_file(path) {
+                Ok(text) => text,
+                Err(message) => {
+                    eprintln!("precono migrate: {message}");
+                    return EXIT_USAGE;
+                }
+            };
+            let document = match parse_json_document(path, &text) {
+                Ok(document) => document,
+                Err(message) => {
+                    eprintln!("{message}");
+                    return EXIT_INVALID;
+                }
+            };
+            let migrated = precono::migrate(&document);
+            println!("{}", canonical_json(&migrated));
+            EXIT_OK
+        }
+        _ => {
+            eprint!("{}", migrate_usage());
+            EXIT_USAGE
+        }
+    }
+}
+
+fn fix_usage() -> String {
+    "Usage: precono fix [--unsafe] [--in-place] DIAGNOSTICS_FILE ARTIFACT_FILE...
+
+Apply safe machine-applicable fix edits from a Diagnostics payload (or an
+array of diagnostics) to the given source files. Prints the canonical JSON
+result {\"sources\": ..., \"applied\": n, \"skipped\": n} to stdout.
+
+Options:
+  --unsafe         Also apply fixes whose applicability is unsafe
+  --in-place       Rewrite changed artifact files in place
+  -h, --help       Show this help
+"
+    .to_string()
+}
+
+fn run_fix(args: &[String]) -> i32 {
+    let mut unsafe_edits = false;
+    let mut in_place = false;
+    let mut paths: Vec<String> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", fix_usage());
+                return EXIT_OK;
+            }
+            "--unsafe" => unsafe_edits = true,
+            "--in-place" => in_place = true,
+            other if other.starts_with('-') => {
+                eprintln!("precono fix: unknown option: {other}");
+                eprint!("{}", fix_usage());
+                return EXIT_USAGE;
+            }
+            other => paths.push(other.to_string()),
+        }
+    }
+    if paths.len() < 2 {
+        eprint!("{}", fix_usage());
+        return EXIT_USAGE;
+    }
+    let diagnostics_path = &paths[0];
+    let diagnostics_text = match read_file(diagnostics_path) {
+        Ok(text) => text,
+        Err(message) => {
+            eprintln!("precono fix: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    let diagnostics_document = match parse_json_document(diagnostics_path, &diagnostics_text) {
+        Ok(document) => document,
+        Err(message) => {
+            eprintln!("{message}");
+            return EXIT_INVALID;
+        }
+    };
+    let diagnostics = match diagnostics_document {
+        Value::Array(items) => items,
+        Value::Object(mut object) => match object.remove("diagnostics") {
+            Some(Value::Array(items)) => items,
+            _ => {
+                eprintln!(
+                    "precono fix: {diagnostics_path}: expected a Diagnostics payload or an array of diagnostics"
+                );
+                return EXIT_INVALID;
+            }
+        },
+        _ => {
+            eprintln!(
+                "precono fix: {diagnostics_path}: expected a Diagnostics payload or an array of diagnostics"
+            );
+            return EXIT_INVALID;
+        }
+    };
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    for path in &paths[1..] {
+        match read_file(path) {
+            Ok(text) => {
+                sources.insert(path.clone(), text);
+            }
+            Err(message) => {
+                eprintln!("precono fix: {message}");
+                return EXIT_USAGE;
+            }
+        }
+    }
+    let result = precono::apply_fixes(&sources, &diagnostics, unsafe_edits);
+    if in_place {
+        for (artifact, text) in &result.sources {
+            if sources.get(artifact).map(String::as_str) != Some(text.as_str()) {
+                if let Err(error) = std::fs::write(artifact, text) {
+                    eprintln!("precono fix: cannot write {artifact}: {error}");
+                    return EXIT_USAGE;
+                }
+            }
+        }
+    }
+    let output = serde_json::json!({
+        "sources": result.sources,
+        "applied": result.applied,
+        "skipped": result.skipped
+    });
+    println!("{}", canonical_json(&output));
+    EXIT_OK
 }
 
 const ENVELOPE_EXCLUDED_KEYS: [&str; 6] =

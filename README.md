@@ -208,6 +208,8 @@ precono canonicalize FILE
 precono collect --merge [--profile FILE]... [--registry FILE]... [--strict] [--output FILE] FILE...
 precono schema [NAME]
 precono version
+precono migrate FILE
+precono fix [--unsafe] [--in-place] DIAGNOSTICS_FILE ARTIFACT_FILE...
 ```
 
 - `validate` detects the document type by the canonical dispatch rule, in
@@ -227,6 +229,17 @@ precono version
   policy, enums, dictionary_data, manifest); `schema NAME` prints one embedded
   JSON document (exit `2` on an unknown name).
 - `version` (and `--version`) prints the crate version.
+- `migrate FILE` migrates a schema 0.1/0.2 document to 0.3.0 (including the
+  Location `document`/`element_id`/`line`/`column`/`span` mapping) and prints
+  its canonical JSON.
+- `fix` applies safe machine-applicable `fix.edits` from a Diagnostics payload
+  (or array of diagnostics) to the given artifact files, prints the canonical
+  JSON result (`sources`, `applied`, `skipped`), and with `--in-place` rewrites
+  changed files; `--unsafe` also applies unsafe fixes.
+
+Wave-3 helpers: `negotiate_schema`, `profile_trust` (federation),
+`apply_fixes`, `to_agent_context`, `migrate`, `to_github_annotations`,
+`to_junit`, `to_checkstyle` and `to_codeclimate`.
 
 Exit codes: `0` ok, `1` validation/parse error, `2` usage/IO error.
 `--profile` loads one fragment, an array of fragments, or a registry object

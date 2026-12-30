@@ -12,9 +12,10 @@
   },
   "packages": [
     {
-      "registryType": "oci",
-      "identifier": "ghcr.io/precono/precono-mcp:0.1.4",
-      "runtimeHint": "docker",
+      "registryType": "mcpb",
+      "identifier": "https://github.com/precono/precono-rs/releases/download/v0.1.4/precono-mcp-0.1.4.mcpb",
+      "version": "0.1.4",
+      "fileSha256": "cafb1c3ec3d851dc602dc1968e2f03febcfccd92979f7ea55749a795fff7963c",
       "transport": {
         "type": "stdio"
       }

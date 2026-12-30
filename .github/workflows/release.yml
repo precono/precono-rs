@@ -87,8 +87,29 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  mcpb:
+    needs: binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          path: dist
+          merge-multiple: true
+      - name: Build universal MCPB bundle
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          scripts/build-mcpb.sh "$version" dist "dist/precono-mcp-${version}.mcpb"
+          sha256sum "dist/precono-mcp-${version}.mcpb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcpb
+          path: dist/*.mcpb
+          if-no-files-found: error
+
   github-release:
-    needs: [publish, binaries, docker]
+    needs: [publish, binaries, docker, mcpb]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -99,6 +120,10 @@ jobs:
           pattern: binaries-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcpb
+          path: dist
       - name: Create GitHub release and attach binaries
         env:
           GH_TOKEN: ${{ github.token }}
@@ -108,7 +133,7 @@ jobs:
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes
           fi
-          gh release upload "$tag" dist/*.tar.gz --clobber
+          gh release upload "$tag" dist/*.tar.gz dist/*.mcpb --clobber
 
   docker:
     needs: publish

@@ -40,11 +40,3 @@ jobs:
           tags: |
             ghcr.io/precono/precono-mcp:${{ steps.version.outputs.version }}
             ghcr.io/precono/precono-mcp:latest
-      - name: Ensure images are public
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for name in preconod precono-mcp; do
-            echo "setting ghcr.io/precono/${name} visibility to public"
-            gh api --method PATCH "/orgs/precono/packages/container/${name}/visibility" -f visibility=public
-          done

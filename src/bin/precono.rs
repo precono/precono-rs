@@ -17,12 +17,16 @@ use cli_support::{
 };
 use precono::ValidationError;
 use precono::{
-    canonical_json, validate, validate_with_registry, validate_with_registry_strict, Channel,
-    Diagnostic, Diagnostics, LogEvent, Message, StreamEnvelope,
+    apply_classification_boundary_value, canonical_json, filter_by_artifacts, from_sarif,
+    parse_github_annotations, profile_digest, profile_trust, render_report, run_check,
+    unified_diff, validate, validate_profile, validate_with_registry,
+    validate_with_registry_strict, Baseline, Channel, Classification, Diagnostic, Diagnostics,
+    LogEvent, Message, ProjectConfig, RedactionMode, ReportFormat, RunLimits, StreamEnvelope,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::process::Command;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -37,6 +41,9 @@ Commands:
   validate      Validate Precono JSON documents against the schema
   canonicalize  Print RFC 8785 (JCS) canonical JSON of a JSON document
   collect       Collect Diagnostic messages into one Diagnostics payload
+  run           Run a tool and normalize its output into Precono diagnostics
+  report        Render diagnostics as agent context or CI-native projections
+  profile       Validate profiles, compute digests or check profile trust
   schema        List or print embedded schema, vocabulary and manifest JSON
   version       Show the precono version
   migrate       Migrate a schema 0.1/0.2 document to schema 0.3.0
@@ -64,6 +71,9 @@ fn run(args: &[String]) -> i32 {
         Some("validate") => run_validate(&args[1..]),
         Some("canonicalize") => run_canonicalize(&args[1..]),
         Some("collect") => run_collect(&args[1..]),
+        Some("run") => run_run(&args[1..]),
+        Some("report") => run_report(&args[1..]),
+        Some("profile") => run_profile(&args[1..]),
         Some("schema") => run_schema(&args[1..]),
         Some("migrate") => run_migrate(&args[1..]),
         Some("fix") => run_fix(&args[1..]),
@@ -166,16 +176,20 @@ fn run_migrate(args: &[String]) -> i32 {
 }
 
 fn fix_usage() -> String {
-    "Usage: precono fix [--unsafe] [--in-place] DIAGNOSTICS_FILE ARTIFACT_FILE...
+    "Usage: precono fix [options] DIAGNOSTICS_FILE ARTIFACT_FILE...
 
 Apply safe machine-applicable fix edits from a Diagnostics payload (or an
 array of diagnostics) to the given source files. Prints the canonical JSON
 result {\"sources\": ..., \"applied\": n, \"skipped\": n} to stdout.
 
 Options:
-  --unsafe         Also apply fixes whose applicability is unsafe
-  --in-place       Rewrite changed artifact files in place
-  -h, --help       Show this help
+  --unsafe             Also apply fixes whose applicability is unsafe
+  --in-place           Rewrite changed artifact files in place
+  --diff               Print a unified diff preview and write nothing
+  --verify CHECK       After --in-place, run configured CHECK and report
+                       resolved/remaining diagnostics (exit 1 if any remain)
+  --config FILE        Path to .precono/config.json for --verify
+  -h, --help           Show this help
 "
     .to_string()
 }
@@ -183,15 +197,36 @@ Options:
 fn run_fix(args: &[String]) -> i32 {
     let mut unsafe_edits = false;
     let mut in_place = false;
+    let mut diff = false;
+    let mut verify_check: Option<String> = None;
+    let mut config_path: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
-    for arg in args {
-        match arg.as_str() {
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
             "-h" | "--help" => {
                 print!("{}", fix_usage());
                 return EXIT_OK;
             }
             "--unsafe" => unsafe_edits = true,
             "--in-place" => in_place = true,
+            "--diff" => diff = true,
+            "--verify" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono fix: --verify requires a CHECK name");
+                    return EXIT_USAGE;
+                };
+                verify_check = Some(value.clone());
+            }
+            "--config" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono fix: --config requires a FILE");
+                    return EXIT_USAGE;
+                };
+                config_path = Some(value.clone());
+            }
             other if other.starts_with('-') => {
                 eprintln!("precono fix: unknown option: {other}");
                 eprint!("{}", fix_usage());
@@ -199,6 +234,15 @@ fn run_fix(args: &[String]) -> i32 {
             }
             other => paths.push(other.to_string()),
         }
+        index += 1;
+    }
+    if diff && in_place {
+        eprintln!("precono fix: --diff and --in-place cannot be combined");
+        return EXIT_USAGE;
+    }
+    if verify_check.is_some() && !in_place {
+        eprintln!("precono fix: --verify requires --in-place");
+        return EXIT_USAGE;
     }
     if paths.len() < 2 {
         eprint!("{}", fix_usage());
@@ -249,24 +293,122 @@ fn run_fix(args: &[String]) -> i32 {
             }
         }
     }
+    let verify_config = if let Some(check_name) = &verify_check {
+        let path = match &config_path {
+            Some(path) => std::path::PathBuf::from(path),
+            None => match std::env::current_dir()
+                .ok()
+                .and_then(|cwd| ProjectConfig::find_from(&cwd))
+            {
+                Some(path) => path,
+                None => {
+                    eprintln!(
+                        "precono fix: no .precono/config.json found for --verify {check_name}"
+                    );
+                    return EXIT_USAGE;
+                }
+            },
+        };
+        let config = match ProjectConfig::load(&path, None) {
+            Ok(config) => config,
+            Err(message) => {
+                eprintln!("precono fix: {message}");
+                return EXIT_USAGE;
+            }
+        };
+        if let Err(message) = config.check(check_name) {
+            eprintln!("precono fix: {message}");
+            return EXIT_USAGE;
+        }
+        Some((config, check_name.clone()))
+    } else {
+        None
+    };
     let result = precono::apply_fixes(&sources, &diagnostics, unsafe_edits);
+    if diff {
+        let mut text = String::new();
+        for (artifact, updated) in &result.sources {
+            if let Some(original) = sources.get(artifact) {
+                if original != updated {
+                    text.push_str(&unified_diff(artifact, original, updated));
+                }
+            }
+        }
+        print!("{text}");
+        return EXIT_OK;
+    }
     if in_place {
         for (artifact, text) in &result.sources {
             if sources.get(artifact).map(String::as_str) != Some(text.as_str()) {
-                if let Err(error) = std::fs::write(artifact, text) {
-                    eprintln!("precono fix: cannot write {artifact}: {error}");
+                if let Err(error) = precono::workspace::write_atomic(
+                    std::path::Path::new(artifact),
+                    text.as_bytes(),
+                ) {
+                    eprintln!("precono fix: {error}");
                     return EXIT_USAGE;
                 }
             }
         }
     }
-    let output = serde_json::json!({
+    let mut verification = None;
+    let mut verify_exit = EXIT_OK;
+    if let Some((config, check_name)) = verify_config {
+        let check_cfg = match config.check(&check_name) {
+            Ok(check) => check,
+            Err(message) => {
+                eprintln!("precono fix: {message}");
+                return EXIT_USAGE;
+            }
+        };
+        let run = match run_check(check_cfg, &config.root_dir, &RunLimits::default()) {
+            Ok(run) => run,
+            Err(message) => {
+                eprintln!("precono fix: {message}");
+                return EXIT_USAGE;
+            }
+        };
+        if !run.passthrough.is_empty() {
+            let _ = std::io::stderr().write_all(&run.passthrough);
+        }
+        let before_keys: BTreeSet<String> = diagnostics
+            .iter()
+            .filter_map(|item| Diagnostic::from_value(item).ok())
+            .map(|diagnostic| precono::content_key(&diagnostic, None))
+            .collect();
+        let after_keys: BTreeSet<String> = run
+            .diagnostics
+            .iter()
+            .map(|diagnostic| precono::content_key(diagnostic, None))
+            .collect();
+        let resolved_keys: Vec<String> = before_keys.difference(&after_keys).cloned().collect();
+        let remaining_keys: Vec<String> = before_keys.intersection(&after_keys).cloned().collect();
+        let new_keys: Vec<String> = after_keys.difference(&before_keys).cloned().collect();
+        if !remaining_keys.is_empty() {
+            verify_exit = EXIT_INVALID;
+        }
+        verification = Some(serde_json::json!({
+            "check": check_name,
+            "resolved": resolved_keys.len(),
+            "remaining": remaining_keys.len(),
+            "new": new_keys.len(),
+            "resolved_keys": resolved_keys,
+            "remaining_keys": remaining_keys,
+            "new_keys": new_keys
+        }));
+    }
+    let mut output = serde_json::json!({
         "sources": result.sources,
         "applied": result.applied,
         "skipped": result.skipped
     });
+    if let Some(verification) = verification {
+        output
+            .as_object_mut()
+            .expect("fix output is an object")
+            .insert("verification".to_string(), verification);
+    }
     println!("{}", canonical_json(&output));
-    EXIT_OK
+    verify_exit
 }
 
 const ENVELOPE_EXCLUDED_KEYS: [&str; 6] =
@@ -579,18 +721,28 @@ fn run_canonicalize(args: &[String]) -> i32 {
 }
 
 fn collect_usage() -> String {
-    "Usage: precono collect --merge [--profile FILE]... [--registry FILE]... [--strict] [--output FILE] FILE...
+    "Usage: precono collect [--merge] [--from FORMAT] [options] FILE...
 
 Read JSON or JSONL inputs (bare messages, Diagnostics payloads or stream
 envelopes) and merge all Diagnostic messages, in input order, into one
-Diagnostics JSON payload.
+Diagnostics JSON payload. With --from, inputs are foreign artifacts instead:
+sarif (SARIF 2.1.0 logs) or github-annotations (GitHub workflow command lines).
 
 Options:
-  --merge          Merge diagnostics from all inputs (required)
+  --merge          Merge diagnostics from all inputs (required unless --from)
+  --from FORMAT    Read foreign artifacts: sarif or github-annotations
   --profile FILE   Profile fragment JSON file (repeatable)
   --registry FILE  Profile-registry JSON file (repeatable)
   --strict         Strict registry validation (unknown/deprecated codes)
   --output FILE    Write the Diagnostics payload to FILE instead of stdout
+  --baseline FILE  Compare against a Baseline JSON file; emit only new
+  --update-baseline FILE  Write the updated baseline after the run
+  --diff-out FILE  Write the BaselineDiff JSON to FILE
+  --changed-files FILE  Restrict diagnostics to paths listed in FILE
+  --diff-base REF  Restrict to `git diff --name-only REF...HEAD`
+  --include-unchanged  Keep unchanged diagnostics when a baseline is given
+  --max-classification LEVEL  Enforce a classification boundary
+  --redaction-mode MODE       redact (default) or drop
   -h, --help       Show this help
 "
     .to_string()
@@ -649,15 +801,46 @@ fn collect_value(
 
 fn run_collect(args: &[String]) -> i32 {
     let mut merge = false;
+    let mut from: Option<String> = None;
     let mut profile_paths: Vec<String> = Vec::new();
     let mut registry_paths: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
     let mut output_path: Option<String> = None;
     let mut strict = false;
+    let mut boundary = BoundaryOptions::new();
+    let mut baseline = BaselineOptions::default();
     let mut index = 0;
     while index < args.len() {
+        let handled = match parse_boundary_flag(args, &mut index, &mut boundary, "collect") {
+            Ok(handled) => handled,
+            Err(code) => return code,
+        };
+        if handled {
+            index += 1;
+            continue;
+        }
+        let handled = match parse_baseline_flag(args, &mut index, &mut baseline, "collect") {
+            Ok(handled) => handled,
+            Err(code) => return code,
+        };
+        if handled {
+            index += 1;
+            continue;
+        }
         match args[index].as_str() {
             "--merge" => merge = true,
+            "--from" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono collect: --from requires a FORMAT");
+                    return EXIT_USAGE;
+                };
+                if value != "sarif" && value != "github-annotations" {
+                    eprintln!("precono collect: unknown --from format `{value}`; expected sarif or github-annotations");
+                    return EXIT_USAGE;
+                }
+                from = Some(value.clone());
+            }
             "--profile" => {
                 index += 1;
                 let Some(path) = args.get(index) else {
@@ -691,7 +874,7 @@ fn run_collect(args: &[String]) -> i32 {
                 files.extend(args[index + 1..].iter().cloned());
                 break;
             }
-            other if other.starts_with('-') => {
+            other if other.starts_with('-') && other != "-" => {
                 eprintln!("precono collect: unknown option: {other}");
                 eprint!("{}", collect_usage());
                 return EXIT_USAGE;
@@ -701,7 +884,7 @@ fn run_collect(args: &[String]) -> i32 {
         index += 1;
     }
 
-    if !merge || files.is_empty() {
+    if (!merge && from.is_none()) || files.is_empty() {
         eprint!("{}", collect_usage());
         return EXIT_USAGE;
     }
@@ -729,23 +912,62 @@ fn run_collect(args: &[String]) -> i32 {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for path in &files {
-        let text = match read_file(path) {
+        let text = match read_input_file(path) {
             Ok(text) => text,
             Err(message) => {
                 eprintln!("precono collect: {message}");
                 return EXIT_USAGE;
             }
         };
-        let documents = match parse_documents(path, &text) {
-            Ok(documents) => documents,
-            Err(message) => {
-                eprintln!("{message}");
-                failed = true;
-                continue;
+        if let Some(format) = &from {
+            match format.as_str() {
+                "sarif" => {
+                    let documents = match parse_documents(path, &text) {
+                        Ok(documents) => documents,
+                        Err(message) => {
+                            eprintln!("{message}");
+                            failed = true;
+                            continue;
+                        }
+                    };
+                    for document in &documents {
+                        let converted = from_sarif(document);
+                        let Some(items) = converted.get("diagnostics").and_then(Value::as_array)
+                        else {
+                            errors
+                                .push(format!("{path}: SARIF conversion produced no diagnostics"));
+                            continue;
+                        };
+                        for item in items {
+                            match Diagnostic::from_value(item) {
+                                Ok(diagnostic) => diagnostics.push(diagnostic),
+                                Err(errors_) => errors
+                                    .push(format!("{path}: invalid SARIF diagnostic: {errors_}")),
+                            }
+                        }
+                    }
+                }
+                "github-annotations" => match parse_github_annotations(&text) {
+                    Ok(parsed) => diagnostics.extend(parsed),
+                    Err(message) => errors.push(format!("{path}: {message}")),
+                },
+                other => {
+                    eprintln!("precono collect: unknown --from format `{other}`");
+                    return EXIT_USAGE;
+                }
             }
-        };
-        for document in &documents {
-            collect_value(path, document, &mut diagnostics, &mut errors);
+        } else {
+            let documents = match parse_documents(path, &text) {
+                Ok(documents) => documents,
+                Err(message) => {
+                    eprintln!("{message}");
+                    failed = true;
+                    continue;
+                }
+            };
+            for document in &documents {
+                collect_value(path, document, &mut diagnostics, &mut errors);
+            }
         }
     }
     for message in &errors {
@@ -783,6 +1005,20 @@ fn run_collect(args: &[String]) -> i32 {
         return EXIT_INVALID;
     }
 
+    let diagnostics = match apply_baseline_workflow(diagnostics, &baseline) {
+        Ok(diagnostics) => diagnostics,
+        Err(message) => {
+            eprintln!("precono collect: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    let diagnostics = match apply_boundary(diagnostics, &profiles, &boundary) {
+        Ok(diagnostics) => diagnostics,
+        Err(message) => {
+            eprintln!("precono collect: {message}");
+            return EXIT_USAGE;
+        }
+    };
     let payload = Diagnostics {
         schema_version: precono::SCHEMA_VERSION.to_string(),
         diagnostics,
@@ -795,16 +1031,1049 @@ fn run_collect(args: &[String]) -> i32 {
     let value = payload.to_value();
     let mut text = serde_json::to_string(&value).expect("diagnostics payload serializes");
     text.push('\n');
-    match output_path {
-        Some(path) => {
-            if let Err(error) = std::fs::write(&path, text) {
-                eprintln!("precono collect: cannot write {path}: {error}");
+    if let Err(message) = write_output_bytes(output_path.as_deref(), text.as_bytes()) {
+        eprintln!("precono collect: {message}");
+        return EXIT_USAGE;
+    }
+    EXIT_OK
+}
+
+#[derive(Debug, Clone)]
+struct BoundaryOptions {
+    max: Option<Classification>,
+    mode: RedactionMode,
+}
+
+impl BoundaryOptions {
+    fn new() -> Self {
+        Self {
+            max: None,
+            mode: RedactionMode::Redact,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct BaselineOptions {
+    baseline: Option<String>,
+    update_baseline: Option<String>,
+    diff_out: Option<String>,
+    changed_files: Option<String>,
+    diff_base: Option<String>,
+    include_unchanged: bool,
+}
+
+fn read_input_file(path: &str) -> Result<String, String> {
+    if path == "-" {
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|error| format!("cannot read stdin: {error}"))?;
+        Ok(text)
+    } else {
+        read_file(path)
+    }
+}
+
+fn write_output_bytes(path: Option<&str>, bytes: &[u8]) -> Result<(), String> {
+    match path {
+        Some(path) => precono::workspace::write_atomic(std::path::Path::new(path), bytes),
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(bytes)
+                .map_err(|error| format!("cannot write stdout: {error}"))?;
+            stdout
+                .flush()
+                .map_err(|error| format!("cannot flush stdout: {error}"))
+        }
+    }
+}
+
+fn validate_diagnostics_with_profiles(
+    diagnostics: &[Diagnostic],
+    profiles: &[Value],
+    strict: bool,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (index, diagnostic) in diagnostics.iter().enumerate() {
+        let violations = registry_validate("diagnostic", &diagnostic.to_value(), profiles, strict);
+        for violation in violations {
+            let pointer = if violation.pointer.is_empty() {
+                "/".to_string()
+            } else {
+                violation.pointer.clone()
+            };
+            let mut line = format!(
+                "precono: /diagnostics/{index}{pointer} [{}]",
+                violation.keyword
+            );
+            if let Some(message) = &violation.message {
+                line.push(' ');
+                line.push_str(message);
+            }
+            errors.push(line);
+        }
+    }
+    errors
+}
+
+fn apply_boundary(
+    diagnostics: Vec<Diagnostic>,
+    profiles: &[Value],
+    options: &BoundaryOptions,
+) -> Result<Vec<Diagnostic>, String> {
+    let Some(max) = options.max else {
+        return Ok(diagnostics);
+    };
+    let mut output = Vec::new();
+    for diagnostic in diagnostics {
+        let value = diagnostic.to_value();
+        if let Some(processed) =
+            apply_classification_boundary_value(&value, profiles, max, options.mode)
+        {
+            let parsed = Diagnostic::from_value(&processed)
+                .map_err(|errors| format!("redacted diagnostic is invalid: {errors}"))?;
+            output.push(parsed);
+        }
+    }
+    Ok(output)
+}
+
+fn normalize_changed_path(path: &str) -> String {
+    let mut value = path.trim();
+    if let Some(rest) = value.strip_prefix("file://") {
+        value = rest;
+    }
+    value.strip_prefix("./").unwrap_or(value).to_string()
+}
+
+fn load_changed_files(options: &BaselineOptions) -> Result<Option<Vec<String>>, String> {
+    if options.changed_files.is_none() && options.diff_base.is_none() {
+        return Ok(None);
+    }
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    if let Some(file) = &options.changed_files {
+        for line in read_input_file(file)?.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                paths.insert(normalize_changed_path(trimmed));
+            }
+        }
+    }
+    if let Some(base) = &options.diff_base {
+        let spec = format!("{base}...HEAD");
+        let output = Command::new("git")
+            .args(["diff", "--name-only", &spec])
+            .output()
+            .map_err(|error| format!("cannot run git diff: {error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "git diff --name-only {spec} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                paths.insert(normalize_changed_path(trimmed));
+            }
+        }
+    }
+    Ok(Some(paths.into_iter().collect()))
+}
+
+fn filter_changed_files(diagnostics: Vec<Diagnostic>, changed: &[String]) -> Vec<Diagnostic> {
+    let mut candidates: Vec<String> = Vec::new();
+    for path in changed {
+        let normalized = normalize_changed_path(path);
+        if !candidates.contains(&normalized) {
+            candidates.push(normalized.clone());
+        }
+        let dotted = format!("./{normalized}");
+        if !candidates.contains(&dotted) {
+            candidates.push(dotted);
+        }
+    }
+    filter_by_artifacts(&diagnostics, &candidates)
+}
+
+fn apply_baseline_workflow(
+    mut diagnostics: Vec<Diagnostic>,
+    options: &BaselineOptions,
+) -> Result<Vec<Diagnostic>, String> {
+    if let Some(changed) = load_changed_files(options)? {
+        diagnostics = filter_changed_files(diagnostics, &changed);
+    }
+    if options.baseline.is_none() && options.update_baseline.is_none() && options.diff_out.is_none()
+    {
+        return Ok(diagnostics);
+    }
+    let baseline_path = options
+        .baseline
+        .clone()
+        .or_else(|| options.update_baseline.clone());
+    let baseline = match &baseline_path {
+        Some(path) if std::path::Path::new(path).exists() => {
+            let text = read_input_file(path)?;
+            let value = parse_json_document(path, &text)?;
+            Baseline::from_value(&value)
+                .map_err(|errors| format!("{path}: invalid baseline: {errors}"))?
+        }
+        _ => Baseline::new(BTreeMap::new()),
+    };
+    let diff = baseline.diff(&diagnostics, None);
+    if let Some(path) = &options.diff_out {
+        let mut text = canonical_json(&diff.to_value());
+        text.push('\n');
+        precono::workspace::write_atomic(std::path::Path::new(path), text.as_bytes())?;
+    }
+    if let Some(path) = &options.update_baseline {
+        let updated = baseline.update(&diagnostics, None);
+        let mut text = updated.to_json();
+        text.push('\n');
+        precono::workspace::write_atomic(std::path::Path::new(path), text.as_bytes())?;
+    }
+    if options.baseline.is_some() && !options.include_unchanged {
+        let new_keys: BTreeSet<String> = diff.new.into_iter().collect();
+        diagnostics.retain(|diagnostic| new_keys.contains(&precono::content_key(diagnostic, None)));
+    }
+    Ok(diagnostics)
+}
+
+fn parse_boundary_flag(
+    args: &[String],
+    index: &mut usize,
+    options: &mut BoundaryOptions,
+    command: &str,
+) -> Result<bool, i32> {
+    match args[*index].as_str() {
+        "--max-classification" => {
+            *index += 1;
+            let Some(value) = args.get(*index) else {
+                eprintln!("precono {command}: --max-classification requires a LEVEL");
+                return Err(EXIT_USAGE);
+            };
+            match value.parse::<Classification>() {
+                Ok(level) => options.max = Some(level),
+                Err(message) => {
+                    eprintln!("precono {command}: {message}");
+                    return Err(EXIT_USAGE);
+                }
+            }
+            Ok(true)
+        }
+        "--redaction-mode" => {
+            *index += 1;
+            let Some(value) = args.get(*index) else {
+                eprintln!("precono {command}: --redaction-mode requires redact or drop");
+                return Err(EXIT_USAGE);
+            };
+            match value.parse::<RedactionMode>() {
+                Ok(mode) => options.mode = mode,
+                Err(message) => {
+                    eprintln!("precono {command}: {message}");
+                    return Err(EXIT_USAGE);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn parse_baseline_flag(
+    args: &[String],
+    index: &mut usize,
+    options: &mut BaselineOptions,
+    command: &str,
+) -> Result<bool, i32> {
+    let take = |index: &mut usize, name: &str| -> Result<String, i32> {
+        *index += 1;
+        args.get(*index).cloned().ok_or_else(|| {
+            eprintln!("precono {command}: {name} requires a FILE");
+            EXIT_USAGE
+        })
+    };
+    match args[*index].as_str() {
+        "--baseline" => {
+            options.baseline = Some(take(index, "--baseline")?);
+            Ok(true)
+        }
+        "--update-baseline" => {
+            options.update_baseline = Some(take(index, "--update-baseline")?);
+            Ok(true)
+        }
+        "--diff-out" => {
+            options.diff_out = Some(take(index, "--diff-out")?);
+            Ok(true)
+        }
+        "--changed-files" => {
+            options.changed_files = Some(take(index, "--changed-files")?);
+            Ok(true)
+        }
+        "--diff-base" => {
+            options.diff_base = Some(take(index, "--diff-base")?);
+            Ok(true)
+        }
+        "--include-unchanged" => {
+            options.include_unchanged = true;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn load_profiles_for_command(
+    profile_paths: &[String],
+    registry_paths: &[String],
+    command: &str,
+) -> Result<(Vec<Value>, bool), i32> {
+    let mut failed = false;
+    let mut paths = profile_paths.to_vec();
+    paths.extend(registry_paths.iter().cloned());
+    let loaded = match load_profiles(&paths) {
+        Ok(loaded) => loaded,
+        Err(message) => {
+            eprintln!("precono {command}: {message}");
+            return Err(EXIT_USAGE);
+        }
+    };
+    for message in &loaded.json_errors {
+        eprintln!("{message}");
+        failed = true;
+    }
+    for (path, violation) in &loaded.violations {
+        println!("{}", format_violation(path, violation));
+        failed = true;
+    }
+    Ok((loaded.profiles, failed))
+}
+
+fn run_usage() -> String {
+    "Usage: precono run [options] -- COMMAND [ARGS...]
+       precono run --check NAME [--check NAME]... [--config FILE]
+       precono run --all-checks [--config FILE]
+
+Run an existing tool without a shell and normalize its output into one
+Precono Diagnostics payload on stdout (or --output FILE). Preserves the
+tool's exit status when parsing succeeds.
+
+Options:
+  --preset NAME      Built-in output preset: cargo-json, clippy, sarif, gcc,
+                     clang, eslint, ruff, mypy, pyright or go-vet
+  --check NAME       Configured check from .precono/config.json (repeatable)
+  --all-checks       Run every check in the project config
+  --config FILE      Path to .precono/config.json (default: search upward)
+  --profile FILE     Profile fragment JSON file (repeatable)
+  --registry FILE    Profile-registry JSON file (repeatable)
+  --strict           Strict registry validation (unknown/deprecated codes)
+  --output FILE      Write the Diagnostics payload to FILE
+  -h, --help         Show this help
+"
+    .to_string()
+}
+
+fn run_run(args: &[String]) -> i32 {
+    let mut preset: Option<String> = None;
+    let mut check_names: Vec<String> = Vec::new();
+    let mut all_checks = false;
+    let mut config_path: Option<String> = None;
+    let mut profile_paths: Vec<String> = Vec::new();
+    let mut registry_paths: Vec<String> = Vec::new();
+    let mut strict = false;
+    let mut output_path: Option<String> = None;
+    let mut command: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--preset" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono run: --preset requires a NAME");
+                    return EXIT_USAGE;
+                };
+                preset = Some(value.clone());
+            }
+            "--check" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono run: --check requires a NAME");
+                    return EXIT_USAGE;
+                };
+                check_names.push(value.clone());
+            }
+            "--all-checks" => all_checks = true,
+            "--config" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono run: --config requires a FILE");
+                    return EXIT_USAGE;
+                };
+                config_path = Some(value.clone());
+            }
+            "--profile" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono run: --profile requires a FILE");
+                    return EXIT_USAGE;
+                };
+                profile_paths.push(value.clone());
+            }
+            "--registry" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono run: --registry requires a FILE");
+                    return EXIT_USAGE;
+                };
+                registry_paths.push(value.clone());
+            }
+            "--strict" => strict = true,
+            "--output" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono run: --output requires a FILE");
+                    return EXIT_USAGE;
+                };
+                output_path = Some(value.clone());
+            }
+            "-h" | "--help" => {
+                print!("{}", run_usage());
+                return EXIT_OK;
+            }
+            "--" => {
+                command = args[index + 1..].to_vec();
+                break;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("precono run: unknown option: {other}");
+                eprint!("{}", run_usage());
+                return EXIT_USAGE;
+            }
+            other => {
+                eprintln!("precono run: unexpected argument: {other} (use `--` before a command)");
+                eprint!("{}", run_usage());
                 return EXIT_USAGE;
             }
         }
-        None => {
-            let _ = std::io::stdout().write_all(text.as_bytes());
+        index += 1;
+    }
+    if preset.is_some() && (!check_names.is_empty() || all_checks) {
+        eprintln!("precono run: --preset cannot be combined with --check or --all-checks");
+        return EXIT_USAGE;
+    }
+    if all_checks && !check_names.is_empty() {
+        eprintln!("precono run: --all-checks cannot be combined with --check");
+        return EXIT_USAGE;
+    }
+    if preset.is_none() && check_names.is_empty() && !all_checks {
+        eprint!("{}", run_usage());
+        return EXIT_USAGE;
+    }
+    let limits = RunLimits::default();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    let mut exit_code = 0i32;
+    if let Some(preset_name) = &preset {
+        if command.is_empty() {
+            eprintln!("precono run: --preset requires a command after `--`");
+            return EXIT_USAGE;
+        }
+        let root = match std::env::current_dir() {
+            Ok(root) => root,
+            Err(error) => {
+                eprintln!("precono run: cannot determine current directory: {error}");
+                return EXIT_USAGE;
+            }
+        };
+        let check = precono::CheckConfig {
+            name: "command".to_string(),
+            preset: preset_name.clone(),
+            command,
+            cwd: None,
+            description: None,
+        };
+        let result = match run_check(&check, &root, &limits) {
+            Ok(result) => result,
+            Err(message) => {
+                eprintln!("precono run: {message}");
+                return EXIT_USAGE;
+            }
+        };
+        if !result.passthrough.is_empty() {
+            let _ = std::io::stderr().write_all(&result.passthrough);
+        }
+        diagnostics.extend(result.diagnostics);
+        exit_code = result
+            .exit_code
+            .unwrap_or(if result.success { 0 } else { 1 });
+    } else {
+        let path = match config_path {
+            Some(path) => std::path::PathBuf::from(path),
+            None => match std::env::current_dir()
+                .ok()
+                .and_then(|cwd| ProjectConfig::find_from(&cwd))
+            {
+                Some(path) => path,
+                None => {
+                    eprintln!("precono run: no .precono/config.json found (use --config FILE or --preset)");
+                    return EXIT_USAGE;
+                }
+            },
+        };
+        let config = match ProjectConfig::load(&path, None) {
+            Ok(config) => config,
+            Err(message) => {
+                eprintln!("precono run: {message}");
+                return EXIT_USAGE;
+            }
+        };
+        let checks: Vec<precono::CheckConfig> = if all_checks {
+            if config.checks.is_empty() {
+                eprintln!(
+                    "precono run: no checks are configured in {}",
+                    config.config_path.display()
+                );
+                return EXIT_USAGE;
+            }
+            config.checks.values().cloned().collect()
+        } else {
+            let mut selected = Vec::new();
+            for name in &check_names {
+                match config.check(name) {
+                    Ok(check) => selected.push(check.clone()),
+                    Err(message) => {
+                        eprintln!("precono run: {message}");
+                        return EXIT_USAGE;
+                    }
+                }
+            }
+            selected
+        };
+        for check in &checks {
+            let result = match run_check(check, &config.root_dir, &limits) {
+                Ok(result) => result,
+                Err(message) => {
+                    eprintln!("precono run: {message}");
+                    return EXIT_USAGE;
+                }
+            };
+            if !result.passthrough.is_empty() {
+                let _ = std::io::stderr().write_all(&result.passthrough);
+            }
+            diagnostics.extend(result.diagnostics);
+            if exit_code == 0 {
+                if let Some(code) = result.exit_code {
+                    if code != 0 {
+                        exit_code = code;
+                    }
+                } else if !result.success {
+                    exit_code = 1;
+                }
+            }
         }
     }
+    let (profiles, mut failed) =
+        match load_profiles_for_command(&profile_paths, &registry_paths, "run") {
+            Ok((profiles, failed)) => (profiles, failed),
+            Err(code) => return code,
+        };
+    if !profiles.is_empty() {
+        let errors = validate_diagnostics_with_profiles(&diagnostics, &profiles, strict);
+        for error in errors {
+            eprintln!("{error}");
+            failed = true;
+        }
+    }
+    if failed {
+        return EXIT_INVALID;
+    }
+    let payload = Diagnostics {
+        schema_version: precono::SCHEMA_VERSION.to_string(),
+        diagnostics,
+        provenance: None,
+        jsonld_context: None,
+        jsonld_type: None,
+        jsonld_id: None,
+        unmapped: BTreeMap::new(),
+    };
+    let mut text = serde_json::to_string(&payload.to_value()).expect("diagnostics serializes");
+    text.push('\n');
+    if let Err(message) = write_output_bytes(output_path.as_deref(), text.as_bytes()) {
+        eprintln!("precono run: {message}");
+        return EXIT_USAGE;
+    }
+    exit_code
+}
+
+fn report_usage() -> String {
+    "Usage: precono report --format FORMAT [options] FILE...
+
+Read Precono JSON or JSONL inputs (or `-` for stdin) and render one report.
+
+Options:
+  --format FORMAT      text, agent, github-annotations, junit, checkstyle,
+                       codeclimate, sarif, otlp-json or otlp-proto
+  --budget N           Token budget for --format agent
+  --output FILE        Write output to FILE instead of stdout
+  --profile FILE       Profile fragment JSON file (repeatable)
+  --registry FILE      Profile-registry JSON file (repeatable)
+  --strict             Strict registry validation (unknown/deprecated codes)
+  --baseline FILE      Compare against a Baseline JSON file; emit only new
+  --update-baseline FILE  Write the updated baseline after the run
+  --diff-out FILE      Write the BaselineDiff JSON to FILE
+  --changed-files FILE  Restrict diagnostics to paths listed in FILE
+  --diff-base REF      Restrict to `git diff --name-only REF...HEAD`
+  --include-unchanged  Keep unchanged diagnostics when a baseline is given
+  --max-classification LEVEL  Enforce a classification boundary
+  --redaction-mode MODE       redact (default) or drop
+  -h, --help           Show this help
+"
+    .to_string()
+}
+
+fn run_report(args: &[String]) -> i32 {
+    let mut format: Option<ReportFormat> = None;
+    let mut budget: Option<u64> = None;
+    let mut output_path: Option<String> = None;
+    let mut profile_paths: Vec<String> = Vec::new();
+    let mut registry_paths: Vec<String> = Vec::new();
+    let mut strict = false;
+    let mut boundary = BoundaryOptions::new();
+    let mut baseline = BaselineOptions::default();
+    let mut files: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let handled = match parse_boundary_flag(args, &mut index, &mut boundary, "report") {
+            Ok(handled) => handled,
+            Err(code) => return code,
+        };
+        if handled {
+            index += 1;
+            continue;
+        }
+        let handled = match parse_baseline_flag(args, &mut index, &mut baseline, "report") {
+            Ok(handled) => handled,
+            Err(code) => return code,
+        };
+        if handled {
+            index += 1;
+            continue;
+        }
+        match args[index].as_str() {
+            "--format" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono report: --format requires a FORMAT");
+                    return EXIT_USAGE;
+                };
+                match value.parse::<ReportFormat>() {
+                    Ok(parsed) => format = Some(parsed),
+                    Err(message) => {
+                        eprintln!("precono report: {message}");
+                        return EXIT_USAGE;
+                    }
+                }
+            }
+            "--budget" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono report: --budget requires an integer");
+                    return EXIT_USAGE;
+                };
+                match value.parse::<u64>() {
+                    Ok(parsed) => budget = Some(parsed),
+                    Err(_) => {
+                        eprintln!("precono report: --budget must be a non-negative integer");
+                        return EXIT_USAGE;
+                    }
+                }
+            }
+            "--output" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono report: --output requires a FILE");
+                    return EXIT_USAGE;
+                };
+                output_path = Some(value.clone());
+            }
+            "--profile" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono report: --profile requires a FILE");
+                    return EXIT_USAGE;
+                };
+                profile_paths.push(value.clone());
+            }
+            "--registry" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono report: --registry requires a FILE");
+                    return EXIT_USAGE;
+                };
+                registry_paths.push(value.clone());
+            }
+            "--strict" => strict = true,
+            "-h" | "--help" => {
+                print!("{}", report_usage());
+                return EXIT_OK;
+            }
+            "--" => {
+                files.extend(args[index + 1..].iter().cloned());
+                break;
+            }
+            other if other.starts_with('-') && other != "-" => {
+                eprintln!("precono report: unknown option: {other}");
+                eprint!("{}", report_usage());
+                return EXIT_USAGE;
+            }
+            other => files.push(other.to_string()),
+        }
+        index += 1;
+    }
+    let Some(format) = format else {
+        eprint!("{}", report_usage());
+        return EXIT_USAGE;
+    };
+    if files.is_empty() {
+        eprint!("{}", report_usage());
+        return EXIT_USAGE;
+    }
+    let (profiles, mut failed) =
+        match load_profiles_for_command(&profile_paths, &registry_paths, "report") {
+            Ok(result) => result,
+            Err(code) => return code,
+        };
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
+    for path in &files {
+        let text = match read_input_file(path) {
+            Ok(text) => text,
+            Err(message) => {
+                eprintln!("precono report: {message}");
+                return EXIT_USAGE;
+            }
+        };
+        let documents = match parse_documents(path, &text) {
+            Ok(documents) => documents,
+            Err(message) => {
+                eprintln!("{message}");
+                failed = true;
+                continue;
+            }
+        };
+        let mut errors = Vec::new();
+        for document in &documents {
+            collect_value(path, document, &mut diagnostics, &mut errors);
+        }
+        for message in errors {
+            eprintln!("{message}");
+            failed = true;
+        }
+    }
+    if !profiles.is_empty() {
+        let errors = validate_diagnostics_with_profiles(&diagnostics, &profiles, strict);
+        for error in errors {
+            eprintln!("{error}");
+            failed = true;
+        }
+    }
+    if failed {
+        return EXIT_INVALID;
+    }
+    let diagnostics = match apply_baseline_workflow(diagnostics, &baseline) {
+        Ok(diagnostics) => diagnostics,
+        Err(message) => {
+            eprintln!("precono report: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    let diagnostics = match apply_boundary(diagnostics, &profiles, &boundary) {
+        Ok(diagnostics) => diagnostics,
+        Err(message) => {
+            eprintln!("precono report: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    let bytes = match render_report(format, &diagnostics, budget) {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            eprintln!("precono report: {message}");
+            return EXIT_USAGE;
+        }
+    };
+    if let Err(message) = write_output_bytes(output_path.as_deref(), &bytes) {
+        eprintln!("precono report: {message}");
+        return EXIT_USAGE;
+    }
     EXIT_OK
+}
+
+fn profile_usage() -> String {
+    "Usage: precono profile COMMAND [options] FILE...
+       precono profile validate [--json] FILE...
+       precono profile digest FILE
+       precono profile trust FILE --trusted-keys FILE [--revoked-keyids FILE] [--json]
+
+Options:
+  --json              Print machine-readable JSON
+  --trusted-keys FILE JSON object mapping keyid to pinned profile digest
+  --revoked-keyids FILE  JSON array of revoked key ids (or one per line)
+  -h, --help          Show this help
+"
+    .to_string()
+}
+
+fn run_profile(args: &[String]) -> i32 {
+    let Some(command) = args.first().map(String::as_str) else {
+        eprint!("{}", profile_usage());
+        return EXIT_USAGE;
+    };
+    if command == "-h" || command == "--help" {
+        print!("{}", profile_usage());
+        return EXIT_OK;
+    }
+    let rest = &args[1..];
+    match command {
+        "validate" => {
+            let mut json_output = false;
+            let mut files = Vec::new();
+            for arg in rest {
+                match arg.as_str() {
+                    "--json" => json_output = true,
+                    "-h" | "--help" => {
+                        print!("{}", profile_usage());
+                        return EXIT_OK;
+                    }
+                    other if other.starts_with('-') => {
+                        eprintln!("precono profile validate: unknown option: {other}");
+                        return EXIT_USAGE;
+                    }
+                    other => files.push(other.to_string()),
+                }
+            }
+            if files.is_empty() {
+                eprint!("{}", profile_usage());
+                return EXIT_USAGE;
+            }
+            let mut failed = false;
+            let mut report_files = Vec::new();
+            for path in &files {
+                let text = match read_input_file(path) {
+                    Ok(text) => text,
+                    Err(message) => {
+                        eprintln!("precono profile validate: {message}");
+                        return EXIT_USAGE;
+                    }
+                };
+                let mut errors = Vec::new();
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(value) => {
+                        for violation in validate_profile(&value) {
+                            failed = true;
+                            let pointer = if violation.pointer.is_empty() {
+                                "/".to_string()
+                            } else {
+                                violation.pointer.clone()
+                            };
+                            let message = violation.message.clone().unwrap_or_default();
+                            if json_output {
+                                errors.push(serde_json::json!({
+                                    "pointer": pointer,
+                                    "keyword": violation.keyword,
+                                    "message": message
+                                }));
+                            } else {
+                                println!("{} [{}] {}", pointer, violation.keyword, message);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        failed = true;
+                        let message = format!("{path}: invalid JSON: {error}");
+                        if json_output {
+                            errors.push(serde_json::json!({
+                                "pointer": "",
+                                "keyword": "parse",
+                                "message": message
+                            }));
+                        } else {
+                            eprintln!("{message}");
+                        }
+                    }
+                }
+                if json_output {
+                    report_files.push(serde_json::json!({"file": path, "errors": errors}));
+                }
+            }
+            if json_output {
+                let value = serde_json::json!({"valid": !failed, "files": report_files});
+                println!("{}", canonical_json(&value));
+            }
+            if failed {
+                EXIT_INVALID
+            } else {
+                EXIT_OK
+            }
+        }
+        "digest" => {
+            let files: Vec<&String> = rest.iter().filter(|arg| !arg.starts_with('-')).collect();
+            if files.len() != 1 {
+                eprint!("{}", profile_usage());
+                return EXIT_USAGE;
+            }
+            let path = files[0];
+            let text = match read_input_file(path) {
+                Ok(text) => text,
+                Err(message) => {
+                    eprintln!("precono profile digest: {message}");
+                    return EXIT_USAGE;
+                }
+            };
+            let value: Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("{path}: invalid JSON: {error}");
+                    return EXIT_INVALID;
+                }
+            };
+            println!("{}", profile_digest(&value));
+            EXIT_OK
+        }
+        "trust" => {
+            let mut json_output = false;
+            let mut trusted_keys_path: Option<String> = None;
+            let mut revoked_path: Option<String> = None;
+            let mut files: Vec<String> = Vec::new();
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--json" => json_output = true,
+                    "--trusted-keys" => {
+                        index += 1;
+                        let Some(value) = rest.get(index) else {
+                            eprintln!("precono profile trust: --trusted-keys requires a FILE");
+                            return EXIT_USAGE;
+                        };
+                        trusted_keys_path = Some(value.clone());
+                    }
+                    "--revoked-keyids" => {
+                        index += 1;
+                        let Some(value) = rest.get(index) else {
+                            eprintln!("precono profile trust: --revoked-keyids requires a FILE");
+                            return EXIT_USAGE;
+                        };
+                        revoked_path = Some(value.clone());
+                    }
+                    "-h" | "--help" => {
+                        print!("{}", profile_usage());
+                        return EXIT_OK;
+                    }
+                    other if other.starts_with('-') => {
+                        eprintln!("precono profile trust: unknown option: {other}");
+                        return EXIT_USAGE;
+                    }
+                    other => files.push(other.to_string()),
+                }
+                index += 1;
+            }
+            let Some(trusted_path) = trusted_keys_path else {
+                eprintln!("precono profile trust: --trusted-keys FILE is required");
+                return EXIT_USAGE;
+            };
+            if files.len() != 1 {
+                eprint!("{}", profile_usage());
+                return EXIT_USAGE;
+            }
+            let text = match read_input_file(&files[0]) {
+                Ok(text) => text,
+                Err(message) => {
+                    eprintln!("precono profile trust: {message}");
+                    return EXIT_USAGE;
+                }
+            };
+            let profile: Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("{}: invalid JSON: {error}", files[0]);
+                    return EXIT_INVALID;
+                }
+            };
+            let trusted_text = match read_input_file(&trusted_path) {
+                Ok(text) => text,
+                Err(message) => {
+                    eprintln!("precono profile trust: {message}");
+                    return EXIT_USAGE;
+                }
+            };
+            let trusted_value: Value = match serde_json::from_str(&trusted_text) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("{trusted_path}: invalid JSON: {error}");
+                    return EXIT_INVALID;
+                }
+            };
+            let Some(trusted_object) = trusted_value.as_object() else {
+                eprintln!("{trusted_path}: expected a JSON object of keyid -> digest");
+                return EXIT_INVALID;
+            };
+            let mut trusted = BTreeMap::new();
+            for (key, value) in trusted_object {
+                let Some(digest) = value.as_str() else {
+                    eprintln!("{trusted_path}: digest for `{key}` must be a string");
+                    return EXIT_INVALID;
+                };
+                trusted.insert(key.clone(), digest.to_string());
+            }
+            let mut revoked: Vec<String> = Vec::new();
+            if let Some(path) = &revoked_path {
+                let revoked_text = match read_input_file(path) {
+                    Ok(text) => text,
+                    Err(message) => {
+                        eprintln!("precono profile trust: {message}");
+                        return EXIT_USAGE;
+                    }
+                };
+                match serde_json::from_str::<Value>(&revoked_text) {
+                    Ok(Value::Array(items)) => {
+                        for item in items {
+                            match item.as_str() {
+                                Some(value) => revoked.push(value.to_string()),
+                                None => {
+                                    eprintln!("{path}: revoked key ids must be strings");
+                                    return EXIT_INVALID;
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        eprintln!("{path}: expected a JSON array of key ids");
+                        return EXIT_INVALID;
+                    }
+                    Err(_) => {
+                        for line in revoked_text.lines() {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                revoked.push(trimmed.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            let trust = profile_trust(&profile, &trusted, &revoked);
+            if json_output {
+                let value = serde_json::json!({
+                    "trust": trust.as_str(),
+                    "digest": profile_digest(&profile)
+                });
+                println!("{}", canonical_json(&value));
+            } else {
+                println!("{}", trust.as_str());
+            }
+            EXIT_OK
+        }
+        other => {
+            eprintln!("precono profile: unknown command: {other}");
+            eprint!("{}", profile_usage());
+            EXIT_USAGE
+        }
+    }
 }

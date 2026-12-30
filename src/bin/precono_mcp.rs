@@ -6,20 +6,161 @@
 //! computations over JSON values; no files are read or written.
 
 use precono::{
-    apply_fixes, canonical_json, embedded_schema_source, migrate, negotiate_schema, profile_trust,
-    to_agent_context, to_checkstyle, to_codeclimate, to_github_annotations, to_junit, validate,
-    validate_profile, EMBEDDED_SCHEMA_TARGETS,
+    apply_classification_boundary_value, apply_fixes, canonical_json, content_key,
+    embedded_schema_source, migrate, negotiate_schema, profile_trust, run_check, to_agent_context,
+    to_checkstyle, to_codeclimate, to_github_annotations, to_junit, unified_diff, validate,
+    validate_profile, Baseline, CheckConfig, Classification, Diagnostic, ProjectConfig,
+    RedactionMode, RunLimits, EMBEDDED_SCHEMA_TARGETS,
 };
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[path = "../cli_support.rs"]
+mod cli_support;
 
 const MODERN_VERSION: &str = "2026-07-28";
 const LEGACY_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const SERVER_NAME: &str = "precono-mcp";
 const CACHE_TTL_MS: u64 = 3_600_000;
 const SCHEMA_PATH: &str = "0.3";
-const INSTRUCTIONS: &str = "Precono is the shared diagnostics and logging-channel contract (schema 0.3.0). Use precono_validate to check Precono JSON documents (Diagnostic, Location, Channel, LogEvent, Diagnostics, Provenance, StreamEnvelope, Policy or profile), precono_migrate to upgrade schema 0.1/0.2 documents, precono_fix to apply safe diagnostic edits to source texts, precono_agent_context to render diagnostics for agents, precono_ci_format for CI-native outputs, and precono_schema / resources for the embedded schema. See https://www.precono.org/.";
+const INSTRUCTIONS: &str = "Precono is the shared diagnostics and logging-channel contract (schema 0.3.0). Use precono_validate to check Precono JSON documents (Diagnostic, Location, Channel, LogEvent, Diagnostics, Provenance, StreamEnvelope, Policy or profile), precono_migrate to upgrade schema 0.1/0.2 documents, precono_fix to apply safe diagnostic edits to source texts, precono_agent_context to render diagnostics for agents, precono_ci_format for CI-native outputs, and precono_schema / resources for the embedded schema. Workspace tools (precono_list_checks, precono_collect, precono_context, precono_preview_fix, precono_apply_fix, precono_verify) use the configured checks in .precono/config.json; writes require the server --allow-write flag. See https://www.precono.org/.";
+
+struct ServerState {
+    workspace: PathBuf,
+    config_override: Option<PathBuf>,
+    allow_write: bool,
+    limits: RunLimits,
+    profiles: Vec<Value>,
+    max_classification: Option<Classification>,
+    redaction_mode: RedactionMode,
+}
+
+impl ServerState {
+    fn load_config(&self) -> Result<ProjectConfig, String> {
+        let path = match &self.config_override {
+            Some(path) => path.clone(),
+            None => {
+                let candidate = self.workspace.join(precono::DEFAULT_CONFIG_RELATIVE);
+                if !candidate.is_file() {
+                    return Err(format!(
+                        "no .precono/config.json found in workspace {}; create one with named checks to use workspace tools",
+                        self.workspace.display()
+                    ));
+                }
+                candidate
+            }
+        };
+        ProjectConfig::load(&path, Some(&self.workspace))
+    }
+
+    fn selected_checks(
+        &self,
+        config: &ProjectConfig,
+        names: &[String],
+    ) -> Result<Vec<CheckConfig>, String> {
+        if names.is_empty() {
+            if config.checks.is_empty() {
+                return Err(format!(
+                    "no checks are configured in {}",
+                    config.config_path.display()
+                ));
+            }
+            Ok(config.checks.values().cloned().collect())
+        } else {
+            let mut selected = Vec::new();
+            for name in names {
+                selected.push(config.check(name)?.clone());
+            }
+            Ok(selected)
+        }
+    }
+
+    fn collect_diagnostics(
+        &self,
+        names: &[String],
+    ) -> Result<(Vec<Diagnostic>, Vec<String>), String> {
+        let config = self.load_config()?;
+        let checks = self.selected_checks(&config, names)?;
+        let check_names: Vec<String> = checks.iter().map(|check| check.name.clone()).collect();
+        let mut diagnostics = Vec::new();
+        for check in &checks {
+            let run = run_check(check, &self.workspace, &self.limits)
+                .map_err(|error| format!("check `{}`: {error}", check.name))?;
+            diagnostics.extend(run.diagnostics);
+        }
+        let diagnostics = self.redact_diagnostics(diagnostics)?;
+        Ok((diagnostics, check_names))
+    }
+
+    fn redact_diagnostics(&self, diagnostics: Vec<Diagnostic>) -> Result<Vec<Diagnostic>, String> {
+        let Some(max) = self.max_classification else {
+            return Ok(diagnostics);
+        };
+        let mut output = Vec::new();
+        for diagnostic in diagnostics {
+            let value = diagnostic.to_value();
+            if let Some(processed) = apply_classification_boundary_value(
+                &value,
+                &self.profiles,
+                max,
+                self.redaction_mode,
+            ) {
+                output.push(
+                    Diagnostic::from_value(&processed)
+                        .map_err(|errors| format!("redacted diagnostic is invalid: {errors}"))?,
+                );
+            }
+        }
+        Ok(output)
+    }
+
+    fn diagnostics_from_args(&self, args: &Map<String, Value>) -> Result<Vec<Value>, String> {
+        if let Some(value) = args.get("diagnostics") {
+            let Some(items) = value.as_array() else {
+                return Err("argument `diagnostics` must be an array".to_string());
+            };
+            return Ok(items.clone());
+        }
+        let checks = string_array(args, "checks", false)?;
+        let (diagnostics, _) = self.collect_diagnostics(&checks)?;
+        Ok(diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.to_value())
+            .collect())
+    }
+
+    fn workspace_sources(&self, diagnostics: &[Value]) -> Result<BTreeMap<String, String>, String> {
+        let mut artifacts: BTreeSet<String> = BTreeSet::new();
+        for diagnostic in diagnostics {
+            if let Some(edits) = diagnostic
+                .get("fix")
+                .and_then(|fix| fix.get("edits"))
+                .and_then(Value::as_array)
+            {
+                for edit in edits {
+                    if let Some(artifact) = edit
+                        .pointer("/location/artifact")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                    {
+                        artifacts.insert(artifact.to_string());
+                    }
+                }
+            }
+        }
+        let mut sources = BTreeMap::new();
+        for artifact in artifacts {
+            let (key, path) = precono::workspace::resolve_artifact(&self.workspace, &artifact)?;
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read artifact `{artifact}`: {error}"))?;
+            sources.insert(key, text);
+        }
+        Ok(sources)
+    }
+}
 
 const ENVELOPE_EXCLUDED_KEYS: [&str; 6] =
     ["diagnostics", "code", "severity", "name", "level", "source"];
@@ -112,6 +253,16 @@ fn annotations(title: &str) -> Value {
     })
 }
 
+fn write_annotations(title: &str) -> Value {
+    json!({
+        "title": title,
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+    })
+}
+
 fn diagnostics_input_schema() -> Value {
     json!({
         "type": "array",
@@ -145,6 +296,26 @@ fn tools() -> Vec<Value> {
                 "required": ["context"]
             },
             "annotations": annotations("Render agent context")
+        }),
+        json!({
+            "name": "precono_apply_fix",
+            "title": "Preview or apply safe fixes",
+            "description": "Preview or apply safe fixes from Precono diagnostics to workspace files. Defaults to a read-only unified diff preview; writes require the server --allow-write flag and apply=true. Unsafe and manual fixes are never applied. Optionally re-run configured checks to verify resolved/remaining diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "diagnostics": diagnostics_input_schema(),
+                    "checks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Configured check names to collect (when diagnostics is omitted) and verify."
+                    },
+                    "apply": {"type": "boolean", "default": false},
+                    "verify": {"type": "boolean", "default": false}
+                }
+            },
+            "outputSchema": {"type": "object"},
+            "annotations": write_annotations("Preview or apply safe fixes")
         }),
         json!({
             "name": "precono_canonicalize",
@@ -190,6 +361,50 @@ fn tools() -> Vec<Value> {
             "annotations": annotations("Format CI outputs")
         }),
         json!({
+            "name": "precono_collect",
+            "title": "Collect workspace diagnostics",
+            "description": "Run configured checks from .precono/config.json in the workspace (only configured argv commands, no shell) and return normalized Precono diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "checks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Configured check names to run; omit to run all configured checks."
+                    }
+                }
+            },
+            "outputSchema": {"type": "object"},
+            "annotations": annotations("Collect workspace diagnostics")
+        }),
+        json!({
+            "name": "precono_context",
+            "title": "Render workspace agent context",
+            "description": "Collect diagnostics from configured workspace checks and render deterministic, optionally token-budgeted agent context. With baseline=true, only diagnostics new relative to the configured baseline are included.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "checks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Configured check names to run; omit to run all configured checks."
+                    },
+                    "budget": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "description": "Optional token budget (ceil(Unicode scalar length / 4))."
+                    },
+                    "baseline": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Filter diagnostics to those new relative to the configured baseline file."
+                    }
+                }
+            },
+            "outputSchema": {"type": "object"},
+            "annotations": annotations("Render workspace agent context")
+        }),
+        json!({
             "name": "precono_fix",
             "title": "Apply diagnostics fixes",
             "description": "Apply the fix.edits of Precono diagnostics to an in-memory map of artifact path to source text. Only safe fixes apply unless unsafe is true; manual fixes never apply. Returns resulting sources and applied/skipped counters.",
@@ -216,6 +431,14 @@ fn tools() -> Vec<Value> {
                 "required": ["sources", "applied", "skipped"]
             },
             "annotations": annotations("Apply diagnostics fixes")
+        }),
+        json!({
+            "name": "precono_list_checks",
+            "title": "List workspace checks",
+            "description": "List the named checks configured in .precono/config.json for this workspace without running them.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "outputSchema": {"type": "object"},
+            "annotations": annotations("List workspace checks")
         }),
         json!({
             "name": "precono_migrate",
@@ -249,6 +472,20 @@ fn tools() -> Vec<Value> {
                 "required": ["version"]
             },
             "annotations": annotations("Negotiate schema version")
+        }),
+        json!({
+            "name": "precono_preview_fix",
+            "title": "Preview safe fix diffs",
+            "description": "Compute a read-only unified diff preview for safe fixes from supplied or collected workspace diagnostics. Never writes files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "diagnostics": diagnostics_input_schema(),
+                    "checks": {"type": "array", "items": {"type": "string"}}
+                }
+            },
+            "outputSchema": {"type": "object"},
+            "annotations": annotations("Preview safe fix diffs")
         }),
         json!({
             "name": "precono_profile_trust",
@@ -339,6 +576,21 @@ fn tools() -> Vec<Value> {
                 "required": ["valid", "target", "errors"]
             },
             "annotations": annotations("Validate Precono document")
+        }),
+        json!({
+            "name": "precono_verify",
+            "title": "Verify fixes against workspace checks",
+            "description": "Run configured workspace checks and compare the result against pre-fix diagnostics using content keys, reporting resolved, remaining and new diagnostics. Does not modify files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "before": diagnostics_input_schema(),
+                    "checks": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["before"]
+            },
+            "outputSchema": {"type": "object"},
+            "annotations": annotations("Verify fixes against workspace checks")
         }),
     ]
 }
@@ -586,17 +838,239 @@ fn tool_schema(args: &Map<String, Value>) -> Result<ToolOutput, String> {
     ))
 }
 
-fn call_tool(name: &str, args: &Map<String, Value>) -> Result<ToolOutput, String> {
+fn bool_arg(args: &Map<String, Value>, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(format!("argument `{key}` must be a boolean")),
+    }
+}
+
+fn diagnostics_json(diagnostics: &[Diagnostic]) -> Vec<Value> {
+    diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.to_value())
+        .collect()
+}
+
+fn verification_output(before: &[Value], after: &[Diagnostic]) -> Result<Value, String> {
+    let mut before_keys = BTreeSet::new();
+    for item in before {
+        let diagnostic = Diagnostic::from_value(item)
+            .map_err(|errors| format!("invalid diagnostic in `before`: {errors}"))?;
+        before_keys.insert(content_key(&diagnostic, None));
+    }
+    let after_keys: BTreeSet<String> = after
+        .iter()
+        .map(|diagnostic| content_key(diagnostic, None))
+        .collect();
+    let resolved_keys: Vec<String> = before_keys.difference(&after_keys).cloned().collect();
+    let remaining_keys: Vec<String> = before_keys.intersection(&after_keys).cloned().collect();
+    let new_keys: Vec<String> = after_keys.difference(&before_keys).cloned().collect();
+    let remaining_diagnostics: Vec<Value> = after
+        .iter()
+        .filter(|diagnostic| before_keys.contains(&content_key(diagnostic, None)))
+        .map(|diagnostic| diagnostic.to_value())
+        .collect();
+    Ok(json!({
+        "resolved": resolved_keys.len(),
+        "remaining": remaining_keys.len(),
+        "new": new_keys.len(),
+        "resolved_keys": resolved_keys,
+        "remaining_keys": remaining_keys,
+        "new_keys": new_keys,
+        "remaining_diagnostics": remaining_diagnostics
+    }))
+}
+
+fn fix_preview(state: &ServerState, diagnostics: &[Value]) -> Result<Value, String> {
+    let sources = state.workspace_sources(diagnostics)?;
+    let result = apply_fixes(&sources, diagnostics, false);
+    let mut diffs = Vec::new();
+    let mut changed_files = Vec::new();
+    for (artifact, updated) in &result.sources {
+        if let Some(original) = sources.get(artifact) {
+            if original != updated {
+                let diff = unified_diff(artifact, original, updated);
+                if !diff.is_empty() {
+                    diffs.push(json!({"artifact": artifact, "diff": diff}));
+                }
+                changed_files.push(artifact.clone());
+            }
+        }
+    }
+    Ok(json!({
+        "applied": result.applied,
+        "skipped": result.skipped,
+        "changed_files": changed_files,
+        "diffs": diffs
+    }))
+}
+
+fn tool_list_checks(state: &ServerState, _args: &Map<String, Value>) -> Result<ToolOutput, String> {
+    let config = state.load_config()?;
+    let checks: Vec<Value> = config
+        .checks
+        .values()
+        .map(|check| {
+            let mut object = Map::new();
+            object.insert("name".to_string(), json!(check.name));
+            object.insert("preset".to_string(), json!(check.preset));
+            if let Some(description) = &check.description {
+                object.insert("description".to_string(), json!(description));
+            }
+            Value::Object(object)
+        })
+        .collect();
+    Ok(ToolOutput::json(json!({"checks": checks})))
+}
+
+fn tool_collect(state: &ServerState, args: &Map<String, Value>) -> Result<ToolOutput, String> {
+    let checks = string_array(args, "checks", false)?;
+    let (diagnostics, ran) = state.collect_diagnostics(&checks)?;
+    let values = diagnostics_json(&diagnostics);
+    Ok(ToolOutput::json(json!({
+        "schema_version": precono::SCHEMA_VERSION,
+        "diagnostics": values,
+        "count": values.len(),
+        "checks": ran
+    })))
+}
+
+fn tool_context(state: &ServerState, args: &Map<String, Value>) -> Result<ToolOutput, String> {
+    let checks = string_array(args, "checks", false)?;
+    let budget = match args.get("budget") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => Some(
+            number
+                .as_u64()
+                .ok_or_else(|| "argument `budget` must be a non-negative integer".to_string())?,
+        ),
+        Some(_) => return Err("argument `budget` must be a non-negative integer".to_string()),
+    };
+    let use_baseline = bool_arg(args, "baseline", false)?;
+    let (diagnostics, ran) = state.collect_diagnostics(&checks)?;
+    let total = diagnostics.len();
+    let diagnostics = if use_baseline {
+        let config = state.load_config()?;
+        let path = config.baseline_path();
+        if !path.is_file() {
+            return Err(format!("baseline file {} was not found", path.display()));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read baseline {}: {error}", path.display()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("baseline {}: invalid JSON: {error}", path.display()))?;
+        let baseline = Baseline::from_value(&value)
+            .map_err(|errors| format!("baseline {}: {errors}", path.display()))?;
+        let diff = baseline.diff(&diagnostics, None);
+        let new_keys: BTreeSet<String> = diff.new.into_iter().collect();
+        diagnostics
+            .into_iter()
+            .filter(|diagnostic| new_keys.contains(&content_key(diagnostic, None)))
+            .collect()
+    } else {
+        diagnostics
+    };
+    let values = diagnostics_json(&diagnostics);
+    let context = to_agent_context(&values, budget);
+    Ok(ToolOutput::with_text(
+        json!({
+            "context": context,
+            "count": values.len(),
+            "total": total,
+            "checks": ran
+        }),
+        context,
+    ))
+}
+
+fn tool_preview_fix(state: &ServerState, args: &Map<String, Value>) -> Result<ToolOutput, String> {
+    let diagnostics = state.diagnostics_from_args(args)?;
+    Ok(ToolOutput::json(fix_preview(state, &diagnostics)?))
+}
+
+fn tool_apply_fix(state: &ServerState, args: &Map<String, Value>) -> Result<ToolOutput, String> {
+    let apply = bool_arg(args, "apply", false)?;
+    let verify = bool_arg(args, "verify", false)?;
+    let diagnostics = state.diagnostics_from_args(args)?;
+    if !apply {
+        return Ok(ToolOutput::json(fix_preview(state, &diagnostics)?));
+    }
+    if !state.allow_write {
+        return Err(
+            "write access is disabled; restart precono-mcp with --allow-write to apply fixes"
+                .to_string(),
+        );
+    }
+    let sources = state.workspace_sources(&diagnostics)?;
+    let result = apply_fixes(&sources, &diagnostics, false);
+    let mut diffs = Vec::new();
+    let mut changed_files = Vec::new();
+    for (artifact, updated) in &result.sources {
+        if let Some(original) = sources.get(artifact) {
+            if original != updated {
+                let diff = unified_diff(artifact, original, updated);
+                if !diff.is_empty() {
+                    diffs.push(json!({"artifact": artifact, "diff": diff}));
+                }
+                let (_key, path) =
+                    precono::workspace::resolve_artifact(&state.workspace, artifact)?;
+                precono::workspace::write_atomic(&path, updated.as_bytes())?;
+                changed_files.push(artifact.clone());
+            }
+        }
+    }
+    let mut output = json!({
+        "applied": result.applied,
+        "skipped": result.skipped,
+        "changed_files": changed_files,
+        "diffs": diffs
+    });
+    if verify {
+        let checks = string_array(args, "checks", false)?;
+        let (after, _) = state.collect_diagnostics(&checks)?;
+        output
+            .as_object_mut()
+            .expect("apply output is an object")
+            .insert(
+                "verification".to_string(),
+                verification_output(&diagnostics, &after)?,
+            );
+    }
+    Ok(ToolOutput::json(output))
+}
+
+fn tool_verify(state: &ServerState, args: &Map<String, Value>) -> Result<ToolOutput, String> {
+    let before = require_arg(args, "before")?
+        .as_array()
+        .ok_or_else(|| "argument `before` must be an array".to_string())?;
+    let checks = string_array(args, "checks", false)?;
+    let (after, _) = state.collect_diagnostics(&checks)?;
+    Ok(ToolOutput::json(verification_output(before, &after)?))
+}
+
+fn call_tool(
+    state: &ServerState,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<ToolOutput, String> {
     match name {
         "precono_agent_context" => tool_agent_context(args),
+        "precono_apply_fix" => tool_apply_fix(state, args),
         "precono_canonicalize" => tool_canonicalize(args),
         "precono_ci_format" => tool_ci_format(args),
+        "precono_collect" => tool_collect(state, args),
+        "precono_context" => tool_context(state, args),
         "precono_fix" => tool_fix(args),
+        "precono_list_checks" => tool_list_checks(state, args),
         "precono_migrate" => tool_migrate(args),
         "precono_negotiate_schema" => tool_negotiate(args),
+        "precono_preview_fix" => tool_preview_fix(state, args),
         "precono_profile_trust" => tool_profile_trust(args),
         "precono_schema" => tool_schema(args),
         "precono_validate" => tool_validate(args),
+        "precono_verify" => tool_verify(state, args),
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -648,7 +1122,12 @@ fn tool_result_error(message: &str, modern: bool) -> Value {
     modernize(result, modern, false)
 }
 
-fn handle_request(method: &str, params: &Value, modern: bool) -> Result<Value, RpcError> {
+fn handle_request(
+    state: &ServerState,
+    method: &str,
+    params: &Value,
+    modern: bool,
+) -> Result<Value, RpcError> {
     match method {
         "initialize" => {
             let requested = params
@@ -713,7 +1192,7 @@ fn handle_request(method: &str, params: &Value, modern: bool) -> Result<Value, R
             if !known {
                 return Err(RpcError::new(-32602, format!("Unknown tool: {name}"), None));
             }
-            match call_tool(name, &arguments) {
+            match call_tool(state, name, &arguments) {
                 Ok(output) => Ok(tool_result_output(output, modern)),
                 Err(message) => Ok(tool_result_error(&message, modern)),
             }
@@ -759,7 +1238,7 @@ fn handle_request(method: &str, params: &Value, modern: bool) -> Result<Value, R
     }
 }
 
-fn handle_message(message: &Value) -> Option<Value> {
+fn handle_message(state: &ServerState, message: &Value) -> Option<Value> {
     let Some(object) = message.as_object() else {
         return Some(error_response(
             Value::Null,
@@ -800,7 +1279,7 @@ fn handle_message(message: &Value) -> Option<Value> {
             }
         }
     }
-    match handle_request(method, &params, modern) {
+    match handle_request(state, method, &params, modern) {
         Ok(result) => Some(json!({"jsonrpc": "2.0", "id": id, "result": result})),
         Err(error) => Some(error_response(id, &error)),
     }
@@ -813,28 +1292,123 @@ fn send_message(out: &mut impl Write, message: &Value) -> io::Result<()> {
 }
 
 fn usage() -> String {
-    "Usage: precono-mcp [--help] [--version]\n\nStdio Model Context Protocol server for Precono 0.3.0. Reads newline-delimited\nJSON-RPC 2.0 requests on stdin and writes newline-delimited responses on stdout.\nSupports MCP 2026-07-28 (server/discover) and legacy initialize clients.\n"
+    "Usage: precono-mcp [options]\n\nStdio Model Context Protocol server for Precono 0.3.0. Reads newline-delimited\nJSON-RPC 2.0 requests on stdin and writes newline-delimited responses on stdout.\nSupports MCP 2026-07-28 (server/discover) and legacy initialize clients.\n\nOptions:\n  --workspace DIR       Workspace root for workspace tools (default: cwd)\n  --config FILE         Path to .precono/config.json\n  --allow-write         Enable precono_apply_fix file writes (default: off)\n  --timeout SECONDS     Workspace command timeout (default: 120)\n  --max-output-bytes N  Per-command output cap (default: 8388608)\n  --profile FILE        Profile fragment JSON file (repeatable)\n  --registry FILE       Profile-registry JSON file (repeatable)\n  --max-classification LEVEL  Classification boundary for returned diagnostics\n  --redaction-mode MODE       redact (default) or drop\n  -h, --help            Show this help\n  -v, --version         Show the version\n"
         .to_string()
+}
+
+fn parse_server_state(args: &[String]) -> Result<Option<ServerState>, (i32, String)> {
+    let mut workspace: Option<PathBuf> = None;
+    let mut config_override: Option<PathBuf> = None;
+    let mut allow_write = false;
+    let mut timeout = 120u64;
+    let mut max_output_bytes = 8 * 1024 * 1024usize;
+    let mut profile_paths: Vec<String> = Vec::new();
+    let mut registry_paths: Vec<String> = Vec::new();
+    let mut max_classification: Option<Classification> = None;
+    let mut redaction_mode = RedactionMode::Redact;
+    let mut index = 0;
+    while index < args.len() {
+        let take = |index: &mut usize, flag: &str| -> Result<String, (i32, String)> {
+            *index += 1;
+            args.get(*index)
+                .cloned()
+                .ok_or_else(|| (2, format!("precono-mcp: {flag} requires a value")))
+        };
+        match args[index].as_str() {
+            "-h" | "--help" => {
+                print!("{}", usage());
+                return Ok(None);
+            }
+            "-v" | "--version" | "version" => {
+                println!("{}", env!("CARGO_PKG_VERSION"));
+                return Ok(None);
+            }
+            "--workspace" => workspace = Some(PathBuf::from(take(&mut index, "--workspace")?)),
+            "--config" => config_override = Some(PathBuf::from(take(&mut index, "--config")?)),
+            "--allow-write" => allow_write = true,
+            "--timeout" => {
+                let value = take(&mut index, "--timeout")?;
+                timeout = value
+                    .parse::<u64>()
+                    .map_err(|_| (2, "precono-mcp: --timeout must be an integer".to_string()))?;
+            }
+            "--max-output-bytes" => {
+                let value = take(&mut index, "--max-output-bytes")?;
+                max_output_bytes = value.parse::<usize>().map_err(|_| {
+                    (
+                        2,
+                        "precono-mcp: --max-output-bytes must be an integer".to_string(),
+                    )
+                })?;
+            }
+            "--profile" => profile_paths.push(take(&mut index, "--profile")?),
+            "--registry" => registry_paths.push(take(&mut index, "--registry")?),
+            "--max-classification" => {
+                let value = take(&mut index, "--max-classification")?;
+                max_classification = Some(
+                    value
+                        .parse::<Classification>()
+                        .map_err(|message| (2, format!("precono-mcp: {message}")))?,
+                );
+            }
+            "--redaction-mode" => {
+                let value = take(&mut index, "--redaction-mode")?;
+                redaction_mode = value
+                    .parse::<RedactionMode>()
+                    .map_err(|message| (2, format!("precono-mcp: {message}")))?;
+            }
+            other => {
+                return Err((2, format!("precono-mcp: unknown argument: {other}")));
+            }
+        }
+        index += 1;
+    }
+    let workspace = match workspace {
+        Some(path) => path,
+        None => std::env::current_dir()
+            .map_err(|error| (2, format!("precono-mcp: cannot determine cwd: {error}")))?,
+    };
+    let workspace = precono::workspace::canonical_root(&workspace)
+        .map_err(|message| (2, format!("precono-mcp: {message}")))?;
+    let mut profile_paths_all = profile_paths;
+    profile_paths_all.extend(registry_paths);
+    let loaded = cli_support::load_profiles(&profile_paths_all)
+        .map_err(|message| (2, format!("precono-mcp: {message}")))?;
+    if !loaded.json_errors.is_empty() || !loaded.violations.is_empty() {
+        let mut messages = loaded.json_errors.clone();
+        for (path, violation) in &loaded.violations {
+            messages.push(cli_support::format_violation(path, violation));
+        }
+        return Err((
+            2,
+            format!("precono-mcp: invalid profiles:\n{}", messages.join("\n")),
+        ));
+    }
+    Ok(Some(ServerState {
+        workspace,
+        config_override,
+        allow_write,
+        limits: RunLimits {
+            timeout: Some(Duration::from_secs(timeout)),
+            max_output_bytes,
+        },
+        profiles: loaded.profiles,
+        max_classification,
+        redaction_mode,
+    }))
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("-h") | Some("--help") => {
-            print!("{}", usage());
-            return;
-        }
-        Some("-v") | Some("--version") | Some("version") => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
-            return;
-        }
-        Some(other) => {
-            eprintln!("precono-mcp: unknown argument: {other}");
+    let state = match parse_server_state(&args) {
+        Ok(Some(state)) => state,
+        Ok(None) => return,
+        Err((code, message)) => {
+            eprintln!("{message}");
             eprint!("{}", usage());
-            std::process::exit(2);
+            std::process::exit(code);
         }
-        None => {}
-    }
+    };
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = io::stdout();
@@ -854,7 +1428,7 @@ fn main() {
             continue;
         }
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(message) => handle_message(&message),
+            Ok(message) => handle_message(&state, &message),
             Err(error) => Some(error_response(
                 Value::Null,
                 &RpcError::new(-32700, format!("Parse error: {error}"), None),

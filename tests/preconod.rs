@@ -811,3 +811,195 @@ fn otlp_proto_sink_posts_protobuf() {
     assert!(contains(b"precono.code"));
     assert!(contains(b"https://precono.org/schema/0.3/"));
 }
+
+#[test]
+fn agent_and_ci_sink_formats() {
+    let dir = TempDir::new("preconod-ci-sinks");
+    let input = encode(&[
+        diagnostic("ACME_PARSE_ERROR", "error", "Unexpected token", "acme"),
+        diagnostic("ACME_WARN", "warning", "Careful", "acme"),
+    ]);
+    let junit = dir.join("out.xml");
+    let checkstyle = dir.join("checkstyle.xml");
+    let codeclimate = dir.join("cc.json");
+    let annotations = dir.join("annotations.txt");
+    let agent = dir.join("agent.txt");
+    let args: Vec<String> = vec![
+        "--sink".into(),
+        format!("junit://{}", path_str(&junit)),
+        "--sink".into(),
+        format!("checkstyle://{}", path_str(&checkstyle)),
+        "--sink".into(),
+        format!("codeclimate://{}", path_str(&codeclimate)),
+        "--sink".into(),
+        format!("github-annotations://{}", path_str(&annotations)),
+        "--sink".into(),
+        format!("agent://{}", path_str(&agent)),
+    ];
+    let output = run_with_stdin(&args, &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(fs::read_to_string(&junit).unwrap().contains("<testsuite"));
+    assert!(fs::read_to_string(&checkstyle)
+        .unwrap()
+        .contains("<checkstyle"));
+    assert!(fs::read_to_string(&codeclimate)
+        .unwrap()
+        .contains("check_name"));
+    assert!(fs::read_to_string(&annotations)
+        .unwrap()
+        .contains("::error"));
+    let agent_text = fs::read_to_string(&agent).unwrap();
+    assert!(agent_text.contains("ACME_PARSE_ERROR"), "{agent_text}");
+}
+
+#[test]
+fn classification_redaction_drop_and_per_sink_clearance() {
+    let dir = TempDir::new("preconod-redaction");
+    let secret = json!({
+        "code": "ACME_SECRET",
+        "severity": "error",
+        "message": "secret text",
+        "source": "acme",
+        "classification": "secret",
+        "metadata": {"acme.record_id": "secret-id"},
+        "notes": ["secret note"]
+    });
+    let public = diagnostic("ACME_PUBLIC", "info", "public text", "acme");
+    let input = encode(&[secret, public]);
+
+    let redacted = run_strs(
+        &[
+            "--max-classification",
+            "internal",
+            "--sink",
+            "jsonl://stdout",
+        ],
+        &input,
+    );
+    assert_eq!(code(&redacted), 0, "stderr: {}", stderr(&redacted));
+    let lines: Vec<Value> = stdout(&redacted)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["message"], "[redacted]");
+    assert!(!stdout(&redacted).contains("secret text"));
+    assert!(!stdout(&redacted).contains("secret note"));
+    assert_eq!(lines[1]["message"], "public text");
+
+    let metrics = dir.join("metrics.json");
+    let dropped = run_strs(
+        &[
+            "--max-classification",
+            "internal",
+            "--redaction-mode",
+            "drop",
+            "--sink",
+            "jsonl://stdout",
+            "--metrics-json",
+            &path_str(&metrics),
+        ],
+        &input,
+    );
+    assert_eq!(code(&dropped), 0, "stderr: {}", stderr(&dropped));
+    let dropped_stdout = stdout(&dropped);
+    let output_lines: Vec<&str> = dropped_stdout.lines().collect();
+    assert_eq!(output_lines.len(), 1);
+    assert!(!dropped_stdout.contains("ACME_SECRET"));
+    let metrics_value: Value =
+        serde_json::from_str(&fs::read_to_string(&metrics).unwrap()).unwrap();
+    assert_eq!(metrics_value["classification_dropped"], 1);
+
+    let public_out = dir.join("public.jsonl");
+    let secret_out = dir.join("secret.jsonl");
+    let out1 = format!("jsonl://{}", path_str(&public_out));
+    let out2 = format!("jsonl://{}", path_str(&secret_out));
+    let clearance = format!("{}=secret", out2);
+    let output = run_strs(
+        &[
+            "--max-classification",
+            "public",
+            "--sink",
+            &out1,
+            "--sink",
+            &out2,
+            "--sink-clearance",
+            &clearance,
+        ],
+        &input,
+    );
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(!fs::read_to_string(&public_out)
+        .unwrap()
+        .contains("secret text"));
+    assert!(fs::read_to_string(&secret_out)
+        .unwrap()
+        .contains("secret text"));
+}
+
+#[test]
+fn classification_from_profile_extension_and_dry_run_metrics() {
+    let dir = TempDir::new("preconod-profile-redaction");
+    let profile = dir.write(
+        "acme-profile.json",
+        &json!({
+            "profile": "acme",
+            "source": "acme",
+            "schema_version": "0.3.0",
+            "code_prefixes": ["ACME_"],
+            "extensions": {
+                "acme.secret_note": {
+                    "type": "string",
+                    "description": "sensitive note",
+                    "applies_to": ["Diagnostic"],
+                    "classification": "secret"
+                }
+            }
+        })
+        .to_string(),
+    );
+    let message = json!({
+        "code": "ACME_LEAK",
+        "severity": "error",
+        "message": "visible?",
+        "source": "acme",
+        "metadata": {"acme.secret_note": "hidden-value"}
+    });
+    let input = encode(&[message]);
+    let output = run_strs(
+        &[
+            "--profile",
+            &path_str(&profile),
+            "--max-classification",
+            "internal",
+            "--sink",
+            "jsonl://stdout",
+        ],
+        &input,
+    );
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let value: Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(value["message"], "[redacted]");
+    assert_eq!(value["metadata"]["acme.secret_note"], "[redacted]");
+
+    let metrics = dir.join("dry-metrics.json");
+    let output = run_strs(
+        &[
+            "--profile",
+            &path_str(&profile),
+            "--max-classification",
+            "internal",
+            "--dry-run",
+            "--sink",
+            "text://stdout",
+            "--metrics-json",
+            &path_str(&metrics),
+        ],
+        &input,
+    );
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+    let metrics_value: Value =
+        serde_json::from_str(&fs::read_to_string(&metrics).unwrap()).unwrap();
+    assert_eq!(metrics_value["redacted"], 1);
+}

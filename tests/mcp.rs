@@ -1,12 +1,21 @@
 //! Protocol tests for the precono-mcp stdio MCP server.
 
-use precono::profile_digest;
+mod common;
+
+use common::{path_str, TempDir};
+use precono::{content_key, profile_digest, Diagnostic};
 use serde_json::{json, Value};
+use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn run_lines(lines: &[&str]) -> Vec<Value> {
+    run_lines_with_args(&[], lines)
+}
+
+fn run_lines_with_args(args: &[&str], lines: &[&str]) -> Vec<Value> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_precono-mcp"))
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -137,20 +146,31 @@ fn modern_tools_list_is_deterministic_and_schema_valid() {
         names,
         vec![
             "precono_agent_context",
+            "precono_apply_fix",
             "precono_canonicalize",
             "precono_ci_format",
+            "precono_collect",
+            "precono_context",
             "precono_fix",
+            "precono_list_checks",
             "precono_migrate",
             "precono_negotiate_schema",
+            "precono_preview_fix",
             "precono_profile_trust",
             "precono_schema",
-            "precono_validate"
+            "precono_validate",
+            "precono_verify"
         ]
     );
     for tool in result["tools"].as_array().unwrap() {
         assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
         assert_eq!(tool["outputSchema"]["type"], "object", "{tool}");
-        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+        if tool["name"] == "precono_apply_fix" {
+            assert_eq!(tool["annotations"]["readOnlyHint"], false, "{tool}");
+            assert_eq!(tool["annotations"]["destructiveHint"], true, "{tool}");
+        } else {
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+        }
         assert!(tool["description"].as_str().is_some(), "{tool}");
     }
 }
@@ -517,4 +537,253 @@ fn notifications_produce_no_output() {
     let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string();
     let responses = run_lines(&[&notification]);
     assert!(responses.is_empty());
+}
+
+fn workspace_fixture(label: &str) -> (TempDir, Value, Value) {
+    let dir = TempDir::new(label);
+    fs::write(dir.join("a.txt"), "let x = 1;\n").unwrap();
+    let diagnostic = json!({
+        "code": "ACME_FIX",
+        "severity": "warning",
+        "message": "rename x to y",
+        "source": "acme",
+        "location": {"artifact": "a.txt"},
+        "fix": {
+            "applicability": "safe",
+            "edits": [{
+                "location": {
+                    "artifact": "a.txt",
+                    "range": {"start": {"offset": 4}, "end": {"offset": 5}}
+                },
+                "replacement": "y"
+            }]
+        }
+    });
+    let diagnostics_path = dir.write(
+        "diagnostics.json",
+        &json!({"schema_version": "0.3.0", "diagnostics": [diagnostic]}).to_string(),
+    );
+    let config = json!({
+        "checks": {
+            "lint": {
+                "preset": "sarif",
+                "command": [
+                    env!("CARGO_BIN_EXE_precono"),
+                    "report",
+                    "--format",
+                    "sarif",
+                    path_str(&diagnostics_path)
+                ],
+                "description": "fixture lint"
+            }
+        }
+    });
+    let config_dir = dir.join(".precono");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(config_dir.join("config.json"), config.to_string()).unwrap();
+    (
+        dir,
+        diagnostic,
+        json!({"config_dir": path_str(&config_dir)}),
+    )
+}
+
+#[test]
+fn workspace_list_collect_and_context_tools() {
+    let (dir, _diagnostic, _) = workspace_fixture("mcp-workspace-read");
+    let workspace = path_str(dir.path());
+    let requests = [
+        modern_call(
+            1,
+            "tools/call",
+            json!({"name": "precono_list_checks", "arguments": {}}),
+        ),
+        modern_call(
+            2,
+            "tools/call",
+            json!({"name": "precono_collect", "arguments": {}}),
+        ),
+        modern_call(
+            3,
+            "tools/call",
+            json!({"name": "precono_context", "arguments": {"budget": 200}}),
+        ),
+    ];
+    let refs: Vec<&str> = requests.iter().map(String::as_str).collect();
+    let responses = run_lines_with_args(&["--workspace", &workspace], &refs);
+    let checks = call_tool_structured(&responses, 1);
+    assert_eq!(checks["checks"][0]["name"], "lint");
+    assert_eq!(checks["checks"][0]["preset"], "sarif");
+
+    let collected = call_tool_structured(&responses, 2);
+    assert_eq!(collected["count"], 1);
+    assert_eq!(collected["diagnostics"][0]["code"], "ACME_FIX");
+
+    let context = call_tool_structured(&responses, 3);
+    assert!(context["context"].as_str().unwrap().contains("ACME_FIX"));
+    assert_eq!(context["count"], 1);
+
+    // Baseline filtering drops known diagnostics.
+    let diagnostic = Diagnostic::from_value(&json!({
+        "code": "ACME_FIX",
+        "severity": "warning",
+        "message": "rename x to y",
+        "source": "acme",
+        "location": {"artifact": "a.txt"}
+    }))
+    .unwrap();
+    let key = content_key(&diagnostic, None);
+    let baseline = json!({"schema_version": "0.3.0", "keys": {key: 1}});
+    fs::write(dir.join(".precono/baseline.json"), baseline.to_string()).unwrap();
+    let request = modern_call(
+        4,
+        "tools/call",
+        json!({"name": "precono_context", "arguments": {"baseline": true}}),
+    );
+    let responses = run_lines_with_args(&["--workspace", &workspace], &[&request]);
+    let context = call_tool_structured(&responses, 4);
+    assert_eq!(context["count"], 0);
+    assert!(context["total"].as_u64().unwrap() >= 1);
+}
+
+#[test]
+fn workspace_preview_apply_fix_is_consent_gated() {
+    let (dir, diagnostic, _) = workspace_fixture("mcp-workspace-write");
+    let workspace = path_str(dir.path());
+    let preview = modern_call(
+        1,
+        "tools/call",
+        json!({"name": "precono_preview_fix", "arguments": {"diagnostics": [diagnostic]}}),
+    );
+    let responses = run_lines_with_args(&["--workspace", &workspace], &[&preview]);
+    let output = call_tool_structured(&responses, 1);
+    assert_eq!(output["changed_files"][0], "a.txt");
+    assert!(output["diffs"][0]["diff"]
+        .as_str()
+        .unwrap()
+        .contains("+let y = 1;"));
+    assert_eq!(
+        fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "let x = 1;\n"
+    );
+
+    let apply = modern_call(
+        2,
+        "tools/call",
+        json!({"name": "precono_apply_fix", "arguments": {"diagnostics": [diagnostic], "apply": true}}),
+    );
+    let responses = run_lines_with_args(&["--workspace", &workspace], &[&apply]);
+    assert_eq!(response_for(&responses, 2)["result"]["isError"], true);
+    assert!(call_tool_text(&responses, 2).contains("--allow-write"));
+    assert_eq!(
+        fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "let x = 1;\n"
+    );
+
+    let responses = run_lines_with_args(&["--workspace", &workspace, "--allow-write"], &[&apply]);
+    let output = call_tool_structured(&responses, 2);
+    assert_eq!(output["changed_files"][0], "a.txt");
+    assert!(output["applied"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "let y = 1;\n"
+    );
+}
+
+#[test]
+fn workspace_fix_refuses_unsafe_and_path_escape() {
+    let (dir, _diagnostic, _) = workspace_fixture("mcp-workspace-safety");
+    let workspace = path_str(dir.path());
+    let unsafe_diag = json!({
+        "code": "ACME_UNSAFE",
+        "severity": "warning",
+        "message": "unsafe",
+        "source": "acme",
+        "fix": {
+            "applicability": "unsafe",
+            "edits": [{
+                "location": {
+                    "artifact": "a.txt",
+                    "range": {"start": {"offset": 0}, "end": {"offset": 1}}
+                },
+                "replacement": "Z"
+            }]
+        }
+    });
+    let request = modern_call(
+        1,
+        "tools/call",
+        json!({"name": "precono_apply_fix", "arguments": {
+            "diagnostics": [unsafe_diag], "apply": true
+        }}),
+    );
+    let responses = run_lines_with_args(&["--workspace", &workspace, "--allow-write"], &[&request]);
+    let output = call_tool_structured(&responses, 1);
+    assert_eq!(output["applied"], 0);
+    assert!(output["skipped"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        fs::read_to_string(dir.join("a.txt")).unwrap(),
+        "let x = 1;\n"
+    );
+
+    fs::write(dir.join("outside.txt"), "outside\n").unwrap();
+    let escape_diag = json!({
+        "code": "ACME_ESCAPE",
+        "severity": "warning",
+        "message": "escape",
+        "source": "acme",
+        "fix": {
+            "applicability": "safe",
+            "edits": [{
+                "location": {
+                    "artifact": "../outside.txt",
+                    "range": {"start": {"offset": 0}, "end": {"offset": 1}}
+                },
+                "replacement": "Z"
+            }]
+        }
+    });
+    let request = modern_call(
+        2,
+        "tools/call",
+        json!({"name": "precono_preview_fix", "arguments": {"diagnostics": [escape_diag]}}),
+    );
+    let responses = run_lines_with_args(&["--workspace", &workspace], &[&request]);
+    assert_eq!(response_for(&responses, 2)["result"]["isError"], true);
+    assert_eq!(
+        fs::read_to_string(dir.join("outside.txt")).unwrap(),
+        "outside\n"
+    );
+}
+
+#[test]
+fn workspace_verify_reports_resolved_and_remaining() {
+    let (dir, diagnostic, _) = workspace_fixture("mcp-workspace-verify");
+    let workspace = path_str(dir.path());
+    let other = json!({
+        "code": "ACME_OTHER",
+        "severity": "warning",
+        "message": "other",
+        "source": "acme"
+    });
+    let resolved_request = modern_call(
+        1,
+        "tools/call",
+        json!({"name": "precono_verify", "arguments": {"before": [other]}}),
+    );
+    let remaining_request = modern_call(
+        2,
+        "tools/call",
+        json!({"name": "precono_verify", "arguments": {"before": [diagnostic]}}),
+    );
+    let refs = [resolved_request.as_str(), remaining_request.as_str()];
+    let responses = run_lines_with_args(&["--workspace", &workspace], &refs);
+    let resolved = call_tool_structured(&responses, 1);
+    assert_eq!(resolved["resolved"], 1);
+    assert_eq!(resolved["remaining"], 0);
+    assert_eq!(resolved["new"], 1);
+
+    let remaining = call_tool_structured(&responses, 2);
+    assert_eq!(remaining["remaining"], 1);
+    assert_eq!(remaining["resolved"], 0);
 }

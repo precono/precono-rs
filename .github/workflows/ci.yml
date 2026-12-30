@@ -28,6 +28,11 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
+      - name: Test action and package metadata scripts
+        if: runner.os == 'Linux'
+        run: |
+          PRECONO_CLI="$PWD/target/debug/precono" bash scripts/test-action.sh
+          bash scripts/test-package-metadata.sh
 
   package:
     runs-on: ubuntu-latest

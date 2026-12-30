@@ -1,0 +1,25 @@
+name: Make GHCR images public
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  public:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Make preconod and precono-mcp images public
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for name in preconod precono-mcp; do
+            echo "setting ghcr.io/precono/${name} visibility to public"
+            gh api --method PATCH "/orgs/precono/packages/container/${name}/visibility" -f visibility=public
+          done

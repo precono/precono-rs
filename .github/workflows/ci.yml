@@ -34,6 +34,9 @@ jobs:
           PRECONO_CLI="$PWD/target/debug/precono" bash scripts/test-action.sh
           bash scripts/test-package-metadata.sh
           bash scripts/test-checksum.sh
+          bash scripts/test-sbom.sh
+          bash scripts/test-mcpb.sh
+          bash scripts/test-install.sh
           python3 scripts/check-release-metadata.py
           bash scripts/test-release-metadata.sh
 

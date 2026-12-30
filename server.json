@@ -15,7 +15,7 @@
       "registryType": "mcpb",
       "identifier": "https://github.com/precono/precono-rs/releases/download/v0.1.6/precono-mcp-0.1.6.mcpb",
       "version": "0.1.6",
-      "fileSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "fileSha256": "c8b05a911604f409c0223892ddc03f5980848bb18f60f4f5ed26a2a025c8afa2",
       "transport": {
         "type": "stdio"
       }

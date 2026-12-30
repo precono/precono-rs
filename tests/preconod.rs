@@ -542,3 +542,189 @@ fn otlp_http_sink_reports_http_errors() {
     assert_eq!(code(&output), 1);
     assert!(stderr(&output).contains("HTTP 500"), "{}", stderr(&output));
 }
+
+#[test]
+fn dry_run_evaluates_without_writing_sinks() {
+    let dir = TempDir::new("preconod-dry-run");
+    let policy = dir.write(
+        "policy.json",
+        &json!({"schema_version": "0.3.0", "filter": "acme=warn"}).to_string(),
+    );
+    let out_path = dir.join("out.txt");
+    let input = encode(&[
+        diagnostic("ACME_INFO", "info", "filtered", "acme"),
+        diagnostic("ACME_WARN", "warning", "kept", "acme"),
+    ]);
+    let args = [
+        "--dry-run",
+        "--policy",
+        &path_str(&policy),
+        "--sink",
+        &format!("text://{}", path_str(&out_path)),
+    ];
+    let output = run_strs(&args, &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert_eq!(stdout(&output), "");
+    assert!(!out_path.exists(), "dry-run must not create sink files");
+    let err = stderr(&output);
+    assert!(
+        err.contains("preconod: policy: 1 emitted, 1 dropped"),
+        "{err}"
+    );
+}
+
+#[test]
+fn explain_prints_policy_decisions() {
+    let dir = TempDir::new("preconod-explain");
+    let policy = dir.write(
+        "policy.json",
+        &json!({
+            "schema_version": "0.3.0",
+            "filter": "acme=warn",
+            "escalations": [{"selector": "ACME_WARN", "severity": "error"}]
+        })
+        .to_string(),
+    );
+    let input = encode(&[
+        diagnostic("ACME_INFO", "info", "filtered", "acme"),
+        diagnostic("ACME_WARN", "warning", "kept", "acme"),
+    ]);
+    let output = run_strs(&["--explain", "--policy", &path_str(&policy)], &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("preconod: explain: ACME_INFO drop reason=filter"),
+        "{err}"
+    );
+    assert!(
+        err.contains("preconod: explain: ACME_WARN emit reason=- sinks=- severity=error"),
+        "{err}"
+    );
+}
+
+#[test]
+fn metrics_json_writes_summary() {
+    let dir = TempDir::new("preconod-metrics");
+    let policy = dir.write(
+        "policy.json",
+        &json!({"schema_version": "0.3.0", "filter": "acme=warn", "budget": {"max": 1}})
+            .to_string(),
+    );
+    let metrics = dir.join("metrics.json");
+    let input = encode(&[
+        diagnostic("ACME_INFO", "info", "filtered", "acme"),
+        diagnostic("ACME_WARN", "warning", "kept", "acme"),
+        diagnostic("ACME_ERROR", "error", "over budget", "acme"),
+    ]);
+    let args = [
+        "--policy",
+        &path_str(&policy),
+        "--metrics-json",
+        &path_str(&metrics),
+    ];
+    let output = run_strs(&args, &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let value: Value =
+        serde_json::from_str(&fs::read_to_string(&metrics).expect("metrics file")).expect("JSON");
+    assert_eq!(value["received"], 3);
+    assert_eq!(value["emitted"], 1);
+    assert_eq!(value["dropped"], 2);
+    assert_eq!(value["by_reason"]["filter"], 1);
+    assert_eq!(value["by_reason"]["budget"], 1);
+    assert_eq!(value["input_errors"], 0);
+    assert_eq!(value["sink_errors"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn policy_file_reloads_on_change_and_keeps_last_valid_policy() {
+    use common::wait_until;
+    use std::os::unix::net::UnixStream;
+
+    let dir = TempDir::new("plr");
+    let socket = dir.join("s");
+    let out_path = dir.join("out.jsonl");
+    let policy_path = dir.write(
+        "policy.json",
+        &json!({"schema_version": "0.3.0", "filter": "acme=warn"}).to_string(),
+    );
+    let policy_key = path_str(&policy_path);
+
+    let mut child = Command::new(bin())
+        .args([
+            "--listen",
+            &path_str(&socket),
+            "--policy",
+            &policy_key,
+            "--sink",
+            &format!("jsonl://{}", path_str(&out_path)),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn preconod --listen");
+    if !wait_until(5000, || socket.exists()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("socket did not appear");
+    }
+    let line_for = |seq: u64| {
+        encode_stream(
+            &[diagnostic("ACME_INFO", "info", "hello", "acme")],
+            None,
+            None,
+            Some("2026-12-29T02:00:00Z"),
+            seq,
+        )
+        .expect("encode stream")
+    };
+    let send = |seq: u64| {
+        use std::io::Read;
+        let mut stream = UnixStream::connect(&socket).expect("connect to preconod");
+        stream
+            .write_all(line_for(seq).as_bytes())
+            .expect("write envelope");
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write");
+        let mut buffer = Vec::new();
+        let _ = stream.read_to_end(&mut buffer);
+    };
+
+    // Line 1: dropped by the initial filter (acme=warn).
+    send(0);
+    // Replace the policy with one that does not match acme: line 2 emits.
+    fs::write(
+        &policy_path,
+        json!({"schema_version": "0.3.0", "filter": "other=error"}).to_string(),
+    )
+    .expect("rewrite policy");
+    send(1);
+    let one_line = wait_until(5000, || {
+        fs::read_to_string(&out_path)
+            .map(|text| text.lines().count() == 1)
+            .unwrap_or(false)
+    });
+    assert!(one_line, "reloaded policy did not emit line 2");
+    // Invalid policy: reload fails and the last valid policy stays active.
+    fs::write(&policy_path, "{not json").expect("write invalid policy");
+    send(2);
+    let two_lines = wait_until(5000, || {
+        fs::read_to_string(&out_path)
+            .map(|text| text.lines().count() == 2)
+            .unwrap_or(false)
+    });
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("wait preconod");
+    assert!(
+        two_lines,
+        "expected two emitted lines; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let content = fs::read_to_string(&out_path).expect("jsonl output");
+    assert_eq!(content.lines().count(), 2, "unexpected output: {content}");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("preconod: policy: reloaded"), "{err}");
+    assert!(err.contains("reload failed"), "{err}");
+}

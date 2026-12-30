@@ -22,8 +22,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name || github.sha }}
+          path: release
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: scripts
+          path: tools
       - name: Generate CycloneDX SBOM
-        run: python3 scripts/generate-sbom.py Cargo.lock sbom.json
+        run: python3 tools/scripts/generate-sbom.py release/Cargo.lock sbom.json
       - uses: actions/upload-artifact@v4
         with:
           name: sbom

@@ -296,6 +296,23 @@ cargo clippy --all-targets -- -D warnings
 
 ## Packaging and distribution
 
+### Installation
+
+- **crates.io** — `cargo add precono`; `cargo install precono` (or `cargo binstall precono`) installs the `precono`, `preconod` and `precono-lsp` binaries.
+- **Prebuilt archives** — every GitHub release attaches
+  `precono-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`,
+  `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`
+  and `x86_64-pc-windows-msvc`, each containing `precono`, `preconod` and
+  `precono-lsp`.
+- **Docker** — the Release workflow publishes `ghcr.io/precono/preconod`
+  (`:latest` and the version tag): `docker run --rm -i ghcr.io/precono/preconod:latest`.
+- **GitHub Actions** — composite action in this repository (`action.yml`):
+  `uses: precono/precono-rs@<tag>` with `files:` (space-separated files to
+  validate) and optional `args:`; it downloads the matching release archive
+  and runs `precono validate`.
+- **pre-commit** — `.pre-commit-hooks.yaml` exposes the `precono-validate`
+  hook (`precono validate` on changed JSON files).
+
 ```sh
 cargo package --list       # packaged files: src/, tests/, testsuite/, precono-schema/schema/
 cargo publish --dry-run

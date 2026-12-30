@@ -35,3 +35,7 @@ serde_json = "1.0"
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
 bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
+
+[[bin]]
+name = "precono-lsp"
+path = "src/bin/precono_lsp.rs"

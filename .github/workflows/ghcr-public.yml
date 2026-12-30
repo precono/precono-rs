@@ -1,25 +1,37 @@
-name: Make GHCR images public
+name: Check GHCR image visibility
 
 on:
   workflow_dispatch:
-  workflow_run:
-    workflows: ["Release"]
-    types: [completed]
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  public:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+  check:
     runs-on: ubuntu-latest
     steps:
-      - name: Make preconod and precono-mcp images public
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check anonymous pullability of published images
         run: |
+          status=0
           for name in preconod precono-mcp; do
-            echo "setting ghcr.io/precono/${name} visibility to public"
-            gh api --method PATCH "/orgs/precono/packages/container/${name}/visibility" -f visibility=public
+            image="ghcr.io/precono/${name}"
+            token="$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:precono/${name}:pull" | jq -r '.token // empty')"
+            code="$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/precono/${name}/manifests/latest")"
+            if [ "$code" = "200" ]; then
+              echo "${image}:latest is publicly pullable"
+            else
+              echo "::warning::${image}:latest is not publicly pullable (HTTP ${code}). An organization owner must set package visibility to public in GitHub package settings (or via a PAT with admin:packages)."
+              status=1
+            fi
           done
+          {
+            echo "### GHCR image visibility"
+            if [ "$status" = "0" ]; then
+              echo "Both preconod and precono-mcp images are publicly pullable."
+            else
+              echo "One or more images are private. Change package visibility to public in the precono organization package settings. The MCPB bundle on GitHub Releases is public and is the package published to the MCP Registry."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -40,7 +40,9 @@ The name comes from Latin *praeco* — herald.
 | `src/bin/precono_lsp.rs` | Reference LSP 3.18 server: pull/push diagnostics, incremental sync and quickfix code actions. |
 | `src/bin/precono_mcp.rs` | Stdio MCP server (2026-07-28 + legacy): schema validation, migration, fixes, agent context, CI outputs and schema resources. |
 | `Dockerfile.mcp` | OCI image for `precono-mcp` (`io.modelcontextprotocol.server.name` labelled). |
-| `server.json` | MCP Registry server manifest (OCI package). |
+| `mcpb/` | MCPB manifest and cross-platform Node launcher for the universal `precono-mcp` bundle. |
+| `scripts/build-mcpb.sh` | Builds `precono-mcp-<version>.mcpb` from the five release archives. |
+| `server.json` | MCP Registry server manifest (MCPB package). |
 | `precono-schema/` | Submodule: `precono/precono-schema` (JSON Schema, enums, dictionary, profiles). |
 | `testsuite/` | Submodule: `precono/precono-testsuite` (shared conformance vectors). |
 | `tests/conformance.rs` | Runs every vector in `testsuite/vectors/` against the engine. |
@@ -335,10 +337,12 @@ and routes messages to sinks.
   vocabulary and manifest document (`resources/list`, `resources/read`,
   `resources/templates/list`).
 
-Run it directly (`precono-mcp`), via `cargo install precono` or from the
-release archives, with `docker run -i --rm ghcr.io/precono/precono-mcp:latest`,
-or discover it in the MCP Registry as `io.github.precono/precono-mcp`
-(`server.json`). A typical MCP client configuration:
+Run it directly (`precono-mcp`), via `cargo install precono`, from the
+release archives, from the universal MCPB bundle
+(`precono-mcp-<version>.mcpb` on every GitHub release), or discover it in the
+MCP Registry as `io.github.precono/precono-mcp` (`server.json`). The OCI image
+`ghcr.io/precono/precono-mcp:<version>` is also published by the Release
+workflow. A typical MCP client configuration:
 
 ```json
 {
@@ -350,9 +354,18 @@ or discover it in the MCP Registry as `io.github.precono/precono-mcp`
 }
 ```
 
-The Release workflow publishes `ghcr.io/precono/precono-mcp:<version>` and
-triggers `.github/workflows/mcp-registry.yml` to publish the registry entry
-with GitHub OIDC.
+The MCPB bundle embeds `precono-mcp` for `darwin-arm64`, `darwin-x64`,
+`linux-arm64`, `linux-x64` and `win32-x64` and a minimal Node.js launcher
+(`server/index.js`) that selects the host binary. The Release workflow builds
+the bundle in its `mcpb` job and attaches it to the GitHub release;
+`.github/workflows/mcp-registry.yml` then syncs `server.json` (version, asset
+URL and SHA-256) and publishes the registry entry with GitHub OIDC.
+
+The Release workflow also pushes `ghcr.io/precono/preconod` and
+`ghcr.io/precono/precono-mcp` to GHCR. New organization packages are private
+by default; an organization owner must set package visibility to public in the
+package settings before anonymous pulls work (the workflow's `GITHUB_TOKEN`
+cannot change organization package visibility).
 
 ## Tests
 
@@ -374,11 +387,14 @@ cargo clippy --all-targets -- -D warnings
   and `x86_64-pc-windows-msvc`, each containing `precono`, `preconod`,
   `precono-lsp` and `precono-mcp`.
 - **Docker** — the Release workflow publishes `ghcr.io/precono/preconod`
-  (`:latest` and the version tag): `docker run --rm -i ghcr.io/precono/preconod:latest`,
-  and `ghcr.io/precono/precono-mcp` for the MCP server:
-  `docker run --rm -i ghcr.io/precono/precono-mcp:latest`.
-- **MCP Registry** — `io.github.precono/precono-mcp` (`server.json`), published
-  by `.github/workflows/mcp-registry.yml` after each release.
+  (`:latest` and the version tag) and `ghcr.io/precono/precono-mcp`. GHCR
+  images are private until an organization owner makes the packages public in
+  the GitHub package settings.
+- **MCPB / MCP Registry** — every GitHub release attaches
+  `precono-mcp-<version>.mcpb` (universal macOS/Linux/Windows bundle); the
+  MCP Registry entry `io.github.precono/precono-mcp` (`server.json`) is
+  published from it by `.github/workflows/mcp-registry.yml` after each
+  release.
 - **GitHub Actions** — composite action in this repository (`action.yml`):
   `uses: precono/precono-rs@<tag>` with `files:` (space-separated files to
   validate) and optional `args:`; it downloads the matching release archive

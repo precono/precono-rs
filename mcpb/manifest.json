@@ -1,0 +1,87 @@
+{
+  "manifest_version": "0.3",
+  "name": "precono-mcp",
+  "display_name": "Precono",
+  "version": "0.1.4",
+  "description": "Schema-grounded diagnostics and logging tools for AI agents.",
+  "long_description": "Precono is a schema-grounded diagnostics and logging-channel contract. This bundle runs the `precono-mcp` stdio server (MCP 2026-07-28 and legacy clients) with prebuilt binaries for macOS, Linux and Windows.",
+  "author": {
+    "name": "Precono"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/precono/precono-rs"
+  },
+  "homepage": "https://www.precono.org/",
+  "documentation": "https://www.precono.org/guide/#mcp",
+  "support": "https://github.com/precono/precono-rs/issues",
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server/index.js"
+      ],
+      "env": {}
+    }
+  },
+  "tools": [
+    {
+      "name": "precono_agent_context",
+      "description": "Render deterministic, optionally token-budgeted text for a list of Precono diagnostics."
+    },
+    {
+      "name": "precono_canonicalize",
+      "description": "Return RFC 8785 (JCS) canonical JSON text for any JSON document."
+    },
+    {
+      "name": "precono_ci_format",
+      "description": "Project Precono diagnostics into CI-native formats: GitHub Actions annotations, JUnit XML, Checkstyle XML or Code Climate JSON."
+    },
+    {
+      "name": "precono_fix",
+      "description": "Apply the fix.edits of Precono diagnostics to an in-memory map of artifact path to source text. Only safe fixes apply unless unsafe is true."
+    },
+    {
+      "name": "precono_migrate",
+      "description": "Migrate a Precono schema 0.1/0.2 document to schema 0.3.0."
+    },
+    {
+      "name": "precono_negotiate_schema",
+      "description": "Negotiate the highest common MAJOR.MINOR between offered and supported schema-version arrays."
+    },
+    {
+      "name": "precono_profile_trust",
+      "description": "Evaluate a profile's signature metadata against pinned keyid -> profile_digest entries and revoked key ids."
+    },
+    {
+      "name": "precono_schema",
+      "description": "List the embedded Precono 0.3.0 schema and vocabulary targets, or return one embedded schema document."
+    },
+    {
+      "name": "precono_validate",
+      "description": "Validate a JSON document against the Precono 0.3.0 schema."
+    }
+  ],
+  "keywords": [
+    "precono",
+    "diagnostics",
+    "logging",
+    "validation",
+    "schema",
+    "sarif",
+    "lsp"
+  ],
+  "license": "MIT",
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "win32",
+      "linux"
+    ],
+    "runtimes": {
+      "node": ">=18.0.0"
+    }
+  }
+}

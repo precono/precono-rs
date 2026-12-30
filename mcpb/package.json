@@ -1,0 +1,7 @@
+{
+  "name": "precono-mcp",
+  "version": "0.1.4",
+  "private": true,
+  "description": "Precono MCP server bundle launcher",
+  "license": "MIT"
+}

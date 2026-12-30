@@ -70,10 +70,15 @@ for entry in "${targets[@]}"; do
   rm -rf "${extract}"
 done
 
+# Normalise timestamps and entry order so identical inputs produce an
+# identical MCPB archive (reproducible builds).
+find "${stage}" -exec touch -t 198001010000 {} +
 tmp_output="${output}.tmp.$$"
 (
   cd "${stage}"
-  zip -qr "${tmp_output}" manifest.json package.json server
+  TZ=UTC find manifest.json package.json server -type f \
+    | LC_ALL=C sort \
+    | zip -q -X -D "${tmp_output}" -@
 )
 mv "${tmp_output}" "${output}"
 echo "built ${output}"

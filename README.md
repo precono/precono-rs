@@ -526,21 +526,28 @@ cargo clippy --all-targets -- -D warnings
 ### Installation
 
 - **crates.io** — `cargo add precono`; `cargo install precono` (or `cargo binstall precono`) installs the `precono`, `preconod`, `precono-lsp` and `precono-mcp` binaries.
+- **One-line installer** — `curl -fsSL https://github.com/precono/precono-rs/releases/latest/download/install.sh | sh`
+  downloads the archive for the current macOS/Linux platform, verifies it
+  against the release `SHA256SUMS`, and installs the four binaries into
+  `~/.local/bin` (override with `PRECONO_VERSION` and `PRECONO_INSTALL_DIR`).
 - **Prebuilt archives** — every GitHub release attaches
   `precono-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`
   and `x86_64-pc-windows-msvc`, each containing `precono`, `preconod`,
   `precono-lsp` and `precono-mcp`, plus `SHA256SUMS` covering all release
-  assets.
+  assets, `install.sh`, a CycloneDX 1.5 `sbom.json` generated from
+  `Cargo.lock`, and GitHub build-provenance attestations covering the
+  archives, MCPB bundle, package metadata, installer, SBOM and checksum
+  manifest.
 - **Docker** — the Release workflow publishes `ghcr.io/precono/preconod`
   (`:latest` and the version tag) and `ghcr.io/precono/precono-mcp`. GHCR
   images are private until an organization owner makes the packages public in
   the GitHub package settings.
 - **MCPB / MCP Registry** — every GitHub release attaches
-  `precono-mcp-<version>.mcpb` (universal macOS/Linux/Windows bundle); the
-  MCP Registry entry `io.github.precono/precono-mcp` (`server.json`) is
-  published from it by `.github/workflows/mcp-registry.yml` after each
-  release.
+  `precono-mcp-<version>.mcpb` (universal macOS/Linux/Windows bundle, built
+  reproducibly with fixed timestamps and sorted entries); the MCP Registry
+  entry `io.github.precono/precono-mcp` (`server.json`) is published from it
+  by `.github/workflows/mcp-registry.yml` after each release.
 - **Homebrew / Scoop** — every GitHub release attaches `precono.rb` and
   `scoop-precono.json` generated from the release archives; when
   `HOMEBREW_TAP_TOKEN`/`SCOOP_BUCKET_TOKEN` secrets are configured the Release
@@ -558,7 +565,9 @@ cargo clippy --all-targets -- -D warnings
   release archives are verified against the release `SHA256SUMS` asset (and
   `gh attestation verify` when `gh` is available). See also
   `scripts/test-action.sh`, `scripts/test-package-metadata.sh`,
-  `scripts/test-checksum.sh` and `scripts/test-release-metadata.sh`.
+  `scripts/test-checksum.sh`, `scripts/test-sbom.sh`,
+  `scripts/test-mcpb.sh`, `scripts/test-install.sh` and
+  `scripts/test-release-metadata.sh`.
 - **pre-commit** — `.pre-commit-hooks.yaml` exposes the `precono-validate`
   hook (`precono validate` on changed JSON files).
 

@@ -24,7 +24,16 @@ The Precono Rust runtime covers:
 - schema-driven validation and profile / registry validation,
 - canonical JSON, content keys, policy evaluation, projections and stream
   helpers,
-- the `precono` command-line interface and the `preconod` local aggregator.
+- the `precono` command-line interface, `preconod` local aggregator,
+  `precono-lsp` language server, `precono-mcp` stdio/HTTP server (including
+  execution consent, workspace confinement and redaction boundaries), and the
+  composite GitHub Action.
+
+## Verifying releases
+
+Every release publishes a CycloneDX `sbom.json`, `SHA256SUMS` and GitHub
+build-provenance attestations. Verify an asset with
+`scripts/verify-checksum.sh` and `gh attestation verify <asset> --repo precono/precono-rs`.
 
 ## Threat model
 

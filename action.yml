@@ -107,3 +107,7 @@ runs:
       uses: github/codeql-action/upload-sarif@v3
       with:
         sarif_file: ${{ steps.run.outputs.sarif-path }}
+
+branding:
+  icon: "shield"
+  color: "green"

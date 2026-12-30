@@ -145,6 +145,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -160,6 +162,18 @@ jobs:
         with:
           name: packages
           path: dist/packages
+      - name: Generate CycloneDX SBOM
+        run: python3 scripts/generate-sbom.py Cargo.lock dist/sbom.json
+      - name: Stage release assets and checksums
+        run: |
+          mkdir -p dist/release
+          cp dist/*.tar.gz dist/*.mcpb dist/sbom.json scripts/install.sh dist/release/
+          cp dist/packages/precono.rb dist/packages/scoop-precono.json dist/release/
+          (cd dist/release && sha256sum -- *.tar.gz *.mcpb sbom.json precono.rb scoop-precono.json install.sh > SHA256SUMS)
+      - name: Attest release assets
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/release/*
       - name: Create GitHub release and attach binaries
         env:
           GH_TOKEN: ${{ github.token }}
@@ -169,12 +183,7 @@ jobs:
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes
           fi
-          staging="$(mktemp -d)"
-          cp dist/*.tar.gz dist/*.mcpb "$staging/"
-          cp dist/packages/precono.rb dist/packages/scoop-precono.json "$staging/"
-          (cd "$staging" && sha256sum *.tar.gz *.mcpb precono.rb scoop-precono.json > SHA256SUMS)
-          gh release upload "$tag" "$staging"/*.tar.gz "$staging"/*.mcpb \
-            "$staging/precono.rb" "$staging/scoop-precono.json" "$staging/SHA256SUMS" --clobber
+          gh release upload "$tag" dist/release/* --clobber
 
   publish-packages:
     needs: [github-release, packages]

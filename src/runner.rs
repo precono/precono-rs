@@ -223,6 +223,7 @@ pub fn run_check(
     let text = String::from_utf8_lossy(&primary);
     let diagnostics = parse_primary_output(&check.preset, &text)
         .map_err(|error| format!("check `{}` ({}): {error}", check.name, check.preset))?;
+    let diagnostics = relativize_artifacts(diagnostics, &cwd);
     let diagnostics = hydrate_line_column_fixes(diagnostics, &[cwd.as_path(), root_dir]);
     Ok(CheckRun {
         diagnostics,
@@ -230,6 +231,59 @@ pub fn run_check(
         success: capture.success,
         passthrough,
     })
+}
+
+fn relative_artifact(value: &str, cwd: &Path) -> Option<String> {
+    let candidate = Path::new(value);
+    if !candidate.is_absolute() {
+        return None;
+    }
+    let relative = if let Ok(relative) = candidate.strip_prefix(cwd) {
+        relative.to_path_buf()
+    } else {
+        let canonical = std::fs::canonicalize(candidate).ok()?;
+        canonical.strip_prefix(cwd).ok()?.to_path_buf()
+    };
+    let text = relative.to_string_lossy().replace('\\', "/");
+    if text.is_empty() || text == "." {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn relativize_value(value: &mut Value, cwd: &Path) {
+    match value {
+        Value::Object(object) => {
+            if let Some(artifact) = object.get("artifact").and_then(Value::as_str) {
+                if let Some(relative) = relative_artifact(artifact, cwd) {
+                    object.insert("artifact".to_string(), Value::String(relative));
+                }
+            }
+            for child in object.values_mut() {
+                relativize_value(child, cwd);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                relativize_value(item, cwd);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Make absolute artifact paths inside the check working directory relative so
+/// diagnostics, content keys and baselines are stable across machines.
+fn relativize_artifacts(diagnostics: Vec<Diagnostic>, cwd: &Path) -> Vec<Diagnostic> {
+    diagnostics
+        .into_iter()
+        .map(|diagnostic| {
+            let mut value = diagnostic.to_value();
+            relativize_value(&mut value, cwd);
+            Diagnostic::from_value(&value).unwrap_or(diagnostic)
+        })
+        .collect()
 }
 
 fn line_column_offset(text: &str, position: &Map<String, Value>) -> Option<u64> {
@@ -619,6 +673,13 @@ fn parse_gcc_clang_output(
     source: &str,
     prefix: &str,
 ) -> Result<Vec<Diagnostic>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return parse_gcc_clang_text(text, source, prefix);
+    }
     let value: Value = serde_json::from_str(text)
         .map_err(|error| format!("invalid {source} JSON diagnostics: {error}"))?;
     let entries = value
@@ -671,6 +732,107 @@ fn parse_gcc_clang_output(
             location,
             notes,
             metadata_with_raw(option),
+            None,
+        )?);
+    }
+    Ok(diagnostics)
+}
+
+fn parse_gcc_clang_text(text: &str, source: &str, prefix: &str) -> Result<Vec<Diagnostic>, String> {
+    struct Pending {
+        kind: String,
+        message: String,
+        option: Option<String>,
+        file: Option<String>,
+        line: Option<u64>,
+        column: Option<u64>,
+        notes: Vec<String>,
+    }
+    let located = regex::Regex::new(
+        r"^(?P<file>.+?):(?P<line>[0-9]+)(?::(?P<col>[0-9]+))?:\s*(?P<kind>fatal error|error|warning|note|remark):\s*(?P<msg>.*?)(?:\s+\[(?P<opt>-W[^\]]+)\])?$",
+    )
+    .map_err(|error| format!("compiler text pattern error: {error}"))?;
+    let unlocated = regex::Regex::new(
+        r"^(?P<program>[^:\s]+):\s*(?P<kind>fatal error|error|warning):\s*(?P<msg>.*)$",
+    )
+    .map_err(|error| format!("compiler text pattern error: {error}"))?;
+    let mut pending: Vec<Pending> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        let caps = if let Some(caps) = located.captures(line) {
+            caps
+        } else if let Some(caps) = unlocated.captures(line) {
+            caps
+        } else {
+            continue;
+        };
+        let kind = caps
+            .name("kind")
+            .map(|value| value.as_str().to_string())
+            .unwrap_or_default();
+        let message = caps
+            .name("msg")
+            .map(|value| value.as_str().trim().to_string())
+            .unwrap_or_default();
+        if kind == "note" || kind == "remark" {
+            if let Some(last) = pending.last_mut() {
+                if !message.is_empty() {
+                    last.notes.push(message);
+                }
+            }
+            continue;
+        }
+        let option = caps
+            .name("opt")
+            .map(|value| value.as_str().to_string())
+            .filter(|value| !value.is_empty());
+        let file = caps
+            .name("file")
+            .map(|value| value.as_str().trim().to_string())
+            .filter(|value| !value.is_empty());
+        let line_number = caps
+            .name("line")
+            .and_then(|value| value.as_str().parse::<u64>().ok());
+        let column = caps
+            .name("col")
+            .and_then(|value| value.as_str().parse::<u64>().ok());
+        pending.push(Pending {
+            kind,
+            message,
+            option,
+            file,
+            line: line_number,
+            column,
+            notes: Vec::new(),
+        });
+    }
+    let mut diagnostics = Vec::new();
+    for entry in pending {
+        let severity = severity_from_text(&entry.kind);
+        let fallback = normalized_upper_token(&entry.kind);
+        let (code_prefix, code_raw) = match entry.option.as_deref() {
+            Some(option) if option.starts_with("-W") => (format!("{prefix}_W"), Some(&option[2..])),
+            Some(option) => (prefix.to_string(), Some(option.trim_start_matches('-'))),
+            None => (prefix.to_string(), None),
+        };
+        let code = normalize_tool_code(
+            &code_prefix,
+            code_raw,
+            if fallback.is_empty() {
+                "UNKNOWN"
+            } else {
+                &fallback
+            },
+        );
+        let location = location_value(entry.file.as_deref(), entry.line, entry.column, None, None);
+        diagnostics.push(build_diagnostic(
+            source,
+            code,
+            severity,
+            entry.message,
+            location,
+            entry.notes,
+            metadata_with_raw(entry.option.as_deref()),
             None,
         )?);
     }

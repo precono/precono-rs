@@ -245,7 +245,11 @@ precono fix [--unsafe] [--in-place|--diff] [--verify CHECK] DIAGNOSTICS_FILE ART
   one `Diagnostics` payload (or `--output FILE`), preserving the tool exit
   status when parsing succeeds (usage/parse/I/O failures exit `2`). Presets:
   `cargo-json`, `clippy`, `sarif`, `gcc`, `clang`, `eslint`, `ruff`, `mypy`,
-  `pyright`, `go-vet`. Example:
+  `pyright`, `go-vet`. The `gcc` and `clang` presets accept structured JSON
+  diagnostics as well as plain compiler stderr lines (with notes attached and
+  `-W...` options normalized to codes); absolute artifact paths inside a
+  check's working directory are made relative so outputs and baselines are
+  stable across machines. Example:
   `precono run --preset cargo-json -- cargo check --message-format=json`.
   Configured named checks load from `.precono/config.json` (`--check NAME`,
   repeatable, or `--all-checks`); commands are argv arrays never shell strings.

@@ -42,10 +42,15 @@ fn code(output: &Output) -> i32 {
 fn fixture_command(path: &Path, exit_code: i32) -> Vec<String> {
     #[cfg(windows)]
     {
+        let escaped = path.display().to_string().replace('\'', "''");
         vec![
-            "cmd".to_string(),
-            "/C".to_string(),
-            format!("type \"{}\" & exit /b {}", path.display(), exit_code),
+            "powershell".to_string(),
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            format!(
+                "Get-Content -Raw -LiteralPath '{}'; exit {}",
+                escaped, exit_code
+            ),
         ]
     }
     #[cfg(not(windows))]
@@ -62,10 +67,15 @@ fn fixture_command(path: &Path, exit_code: i32) -> Vec<String> {
 fn fixture_stderr_command(path: &Path) -> Vec<String> {
     #[cfg(windows)]
     {
+        let escaped = path.display().to_string().replace('\'', "''");
         vec![
-            "cmd".to_string(),
-            "/C".to_string(),
-            format!("type \"{}\" 1>&2", path.display()),
+            "powershell".to_string(),
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            format!(
+                "[Console]::Error.Write((Get-Content -Raw -LiteralPath '{}'))",
+                escaped
+            ),
         ]
     }
     #[cfg(not(windows))]
@@ -822,4 +832,151 @@ fn normalized_toolchain_diagnostics_validate_with_toolchain_profiles() {
             stderr(&output)
         );
     }
+}
+
+#[test]
+fn run_gcc_and_clang_text_stderr_fallback() {
+    let dir = TempDir::new("run-compiler-text");
+    let fixture = dir.write(
+        "clang.txt",
+        "src/widget.c:2:9: warning: unused variable 'unused' [-Wunused-variable]\n    2 |     int unused = 0;\n      |         ^~~~~~\nsrc/widget.c:2:9: note: initialize the variable 'unused' to silence this warning\n1 warning generated.\n",
+    );
+    let command = fixture_stderr_command(&fixture);
+    let mut args = vec![
+        "run".to_string(),
+        "--preset".to_string(),
+        "clang".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(command);
+    let output = run_in(dir.path(), &args);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let diagnostic = &payload["diagnostics"][0];
+    assert_eq!(diagnostic["source"], "clang");
+    assert_eq!(diagnostic["code"], "CLANG_W_UNUSED_VARIABLE");
+    assert_eq!(diagnostic["severity"], "warning");
+    assert_eq!(diagnostic["location"]["artifact"], "src/widget.c");
+    assert_eq!(diagnostic["location"]["range"]["start"]["line"], 2);
+    assert_eq!(diagnostic["location"]["range"]["start"]["column"], 9);
+    assert_eq!(diagnostic["metadata"]["raw_rule_id"], "-Wunused-variable");
+    assert_eq!(
+        diagnostic["notes"][0],
+        "initialize the variable 'unused' to silence this warning"
+    );
+
+    let empty = dir.write("empty.txt", "");
+    let command = fixture_stderr_command(&empty);
+    let mut args = vec![
+        "run".to_string(),
+        "--preset".to_string(),
+        "gcc".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(command);
+    let output = run_in(dir.path(), &args);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(payload["diagnostics"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn baseline_diff_precedes_changed_file_filtering() {
+    let dir = TempDir::new("baseline-changed");
+    let initial = diagnostics_payload(vec![
+        sample_diagnostic("ACME_OLD_A", "error", Some("src/a.rs")),
+        sample_diagnostic("ACME_OLD_B", "warning", Some("src/b.rs")),
+    ]);
+    let initial_path = dir.write("initial.json", &initial.to_string());
+    let baseline = dir.join("baseline.json");
+    let output = run_strs_in(
+        dir.path(),
+        &[
+            "collect",
+            "--merge",
+            "--baseline",
+            &path_str(&baseline),
+            "--update-baseline",
+            &path_str(&baseline),
+            &path_str(&initial_path),
+        ],
+    );
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+
+    let after = diagnostics_payload(vec![
+        sample_diagnostic("ACME_OLD_A", "error", Some("src/a.rs")),
+        sample_diagnostic("ACME_OLD_B", "warning", Some("src/b.rs")),
+        sample_diagnostic("ACME_NEW", "error", Some("src/changed.rs")),
+    ]);
+    let after_path = dir.write("after.json", &after.to_string());
+    let changed = dir.write("changed.txt", "src/changed.rs\n");
+    let diff_out = dir.join("diff.json");
+    let output = run_strs_in(
+        dir.path(),
+        &[
+            "collect",
+            "--merge",
+            "--baseline",
+            &path_str(&baseline),
+            "--changed-files",
+            &path_str(&changed),
+            "--diff-out",
+            &path_str(&diff_out),
+            &path_str(&after_path),
+        ],
+    );
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let diagnostics = payload["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0]["code"], "ACME_NEW");
+    let diff: Value = serde_json::from_str(&fs::read_to_string(&diff_out).unwrap()).unwrap();
+    assert_eq!(diff["new"].as_array().unwrap().len(), 1);
+    assert_eq!(diff["unchanged"].as_array().unwrap().len(), 2);
+    assert_eq!(diff["resolved"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn run_preset_relativizes_absolute_artifacts_inside_check_cwd() {
+    let dir = TempDir::new("run-relative-artifacts");
+    let source = dir.write("abs.py", "import os\n");
+    let fixture = dir.write(
+        "ruff-abs.json",
+        &json!([{
+            "code": "F401",
+            "message": "`os` imported but unused",
+            "filename": path_str(&source),
+            "location": {"row": 1, "column": 8},
+            "end_location": {"row": 1, "column": 10},
+            "severity": "error",
+            "fix": {
+                "applicability": "safe",
+                "message": "Remove unused import",
+                "edits": [{
+                    "content": "",
+                    "location": {"row": 1, "column": 1},
+                    "end_location": {"row": 2, "column": 1}
+                }]
+            }
+        }])
+        .to_string(),
+    );
+    let command = fixture_command(&fixture, 0);
+    let mut args = vec![
+        "run".to_string(),
+        "--preset".to_string(),
+        "ruff".to_string(),
+        "--".to_string(),
+    ];
+    args.extend(command);
+    let output = run_in(dir.path(), &args);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let payload: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let diagnostic = &payload["diagnostics"][0];
+    assert_eq!(diagnostic["location"]["artifact"], "abs.py");
+    assert_eq!(
+        diagnostic["fix"]["edits"][0]["location"]["artifact"],
+        "abs.py"
+    );
+    assert!(diagnostic["fix"]["edits"][0]["location"]["range"]["start"]["offset"].is_number());
 }

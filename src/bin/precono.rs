@@ -1202,12 +1202,13 @@ fn apply_baseline_workflow(
     mut diagnostics: Vec<Diagnostic>,
     options: &BaselineOptions,
 ) -> Result<Vec<Diagnostic>, String> {
-    if let Some(changed) = load_changed_files(options)? {
-        diagnostics = filter_changed_files(diagnostics, &changed);
-    }
+    let changed = load_changed_files(options)?;
     if options.baseline.is_none() && options.update_baseline.is_none() && options.diff_out.is_none()
     {
-        return Ok(diagnostics);
+        return Ok(match changed {
+            Some(changed) => filter_changed_files(diagnostics, &changed),
+            None => diagnostics,
+        });
     }
     let baseline_path = options
         .baseline
@@ -1237,6 +1238,9 @@ fn apply_baseline_workflow(
     if options.baseline.is_some() && !options.include_unchanged {
         let new_keys: BTreeSet<String> = diff.new.into_iter().collect();
         diagnostics.retain(|diagnostic| new_keys.contains(&precono::content_key(diagnostic, None)));
+    }
+    if let Some(changed) = changed {
+        diagnostics = filter_changed_files(diagnostics, &changed);
     }
     Ok(diagnostics)
 }

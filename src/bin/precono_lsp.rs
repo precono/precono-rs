@@ -140,19 +140,15 @@ fn percent_encode_path(text: &str) -> String {
 
 /// Convert a `file://` URI to a filesystem path.
 fn uri_to_path(uri: &str) -> Option<String> {
-    if let Some(rest) = uri.strip_prefix("file://") {
-        let decoded = percent_decode(rest);
-        #[cfg(windows)]
-        {
-            let trimmed = decoded.trim_start_matches('/');
-            return Some(trimmed.to_string());
-        }
-        #[cfg(not(windows))]
-        {
-            Some(decoded)
-        }
-    } else {
-        None
+    let rest = uri.strip_prefix("file://")?;
+    let decoded = percent_decode(rest);
+    #[cfg(windows)]
+    {
+        Some(decoded.trim_start_matches('/').to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Some(decoded)
     }
 }
 

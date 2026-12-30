@@ -34,7 +34,7 @@ The name comes from Latin *praeco* — herald.
 |---|---|
 | `src/` | Engine crate: one module per type, `schema.rs` validation engine. |
 | `src/bin/precono.rs` | CLI: `validate`, `canonicalize`, `collect --merge`, `schema`, `version`. |
-| `src/bin/preconod.rs` | Local stream aggregator: JSONL envelopes to text/jsonl/sarif/otlp/otlp-http sinks, with policy evaluation. |
+| `src/bin/preconod.rs` | Local stream aggregator: JSONL envelopes to text/jsonl/sarif/otlp/otlp-http/otlp-proto sinks, with policy evaluation. |
 | `precono-schema/` | Submodule: `precono/precono-schema` (JSON Schema, enums, dictionary, profiles). |
 | `testsuite/` | Submodule: `precono/precono-testsuite` (shared conformance vectors). |
 | `tests/conformance.rs` | Runs every vector in `testsuite/vectors/` against the engine. |
@@ -277,8 +277,11 @@ and routes messages to sinks.
 - `--sink URI` (repeatable) — `text://`, `jsonl://`, `sarif://`, `otlp://`
   with target `stdout`, `stderr` or a file path, or
   `otlp-http://HOST:PORT[/path]` (default path `/v1/logs`), which POSTs OTLP
-  JSON logs over HTTP/1.1 (`Content-Type: application/json`, plain HTTP; no
-  TLS). Default `text://stdout`. When a policy routing rule matches, its sinks
+  JSON logs over HTTP/1.1 (`Content-Type: application/json`), or
+  `otlp-proto://HOST:PORT[/path]`, which POSTs the same OTLP logs encoded as a
+  proto3 `ExportLogsServiceRequest` (`Content-Type: application/x-protobuf`,
+  `ResourceLogs.schema_url = "https://precono.org/schema/0.3/"`) (plain HTTP;
+  no TLS). Default `text://stdout`. When a policy routing rule matches, its sinks
   are used; otherwise the explicit `--sink` flags apply. Text lines are
   `severity CODE: message` for diagnostics and `level channel: message` for log
   events; JSONL emits canonical JSON messages; SARIF and OTLP accumulate

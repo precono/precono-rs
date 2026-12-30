@@ -728,3 +728,86 @@ fn policy_file_reloads_on_change_and_keeps_last_valid_policy() {
     assert!(err.contains("preconod: policy: reloaded"), "{err}");
     assert!(err.contains("reload failed"), "{err}");
 }
+
+fn serve_one_otlp_bytes(status: &'static str) -> (String, std::thread::JoinHandle<Vec<u8>>) {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut content_length: usize = 0;
+        let mut header_end: Option<usize> = None;
+        loop {
+            let n = stream.read(&mut buf).expect("read");
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&data[..pos]);
+                    for line in headers.lines() {
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if data.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+        stream
+            .write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .expect("respond");
+        data
+    });
+    (format!("otlp-proto://{addr}/v1/logs"), handle)
+}
+
+#[test]
+fn otlp_proto_sink_posts_protobuf() {
+    let (uri, handle) = serve_one_otlp_bytes("200 OK");
+    let input = encode(&[diagnostic(
+        "ACME_PARSE_ERROR",
+        "error",
+        "Unexpected token",
+        "acme",
+    )]);
+    let output = run_strs(&["--sink", &uri], &input);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let raw = handle.join().expect("server thread");
+    let header_end = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("header end")
+        + 4;
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    assert!(
+        headers.starts_with("POST /v1/logs HTTP/1.1\r\n"),
+        "{headers}"
+    );
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("content-type: application/x-protobuf"),
+        "{headers}"
+    );
+    let body = &raw[header_end..];
+    let contains = |needle: &[u8]| body.windows(needle.len()).any(|window| window == needle);
+    assert!(contains(b"Unexpected token"));
+    assert!(contains(b"precono.code"));
+    assert!(contains(b"https://precono.org/schema/0.3/"));
+}

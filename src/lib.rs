@@ -53,6 +53,7 @@ pub mod level;
 pub mod location;
 pub mod log_event;
 pub mod migrate;
+pub mod otlp_proto;
 pub mod policy;
 pub mod position;
 pub mod projections;
@@ -86,6 +87,7 @@ pub use level::Level;
 pub use location::Location;
 pub use log_event::LogEvent;
 pub use migrate::migrate;
+pub use otlp_proto::{otlp_protobuf, OTLP_SCHEMA_URL};
 pub use policy::{
     apply_policy, evaluate_policy, parse_filter, parse_policy, parse_routing, Decision, Filter,
     Policy, Routing, Selector,

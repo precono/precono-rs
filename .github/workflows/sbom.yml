@@ -22,8 +22,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name || github.sha }}
+          path: release
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: scripts
+          path: tools
       - name: Generate CycloneDX SBOM
-        run: python3 scripts/generate-sbom.py Cargo.lock sbom.json
+        run: python3 tools/scripts/generate-sbom.py release/Cargo.lock sbom.json
       - uses: actions/upload-artifact@v4
         with:
           name: sbom
@@ -43,7 +49,11 @@ jobs:
             exit 1
           fi
           staging="$(mktemp -d)"
-          gh release download "$TAG" --dir "$staging" --clobber
+          gh release download "$TAG" --repo "${GITHUB_REPOSITORY}" --dir "$staging" --clobber
           cp sbom.json "$staging/sbom.json"
-          (cd "$staging" && sha256sum --ignore-missing -- *.tar.gz *.mcpb sbom.json precono.rb scoop-precono.json install.sh > SHA256SUMS)
-          gh release upload "$TAG" "$staging/sbom.json" "$staging/SHA256SUMS" --clobber
+          (
+            cd "$staging"
+            files="$(find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | LC_ALL=C sort)"
+            printf '%s\n' "${files}" | xargs -r sha256sum -- > SHA256SUMS
+          )
+          gh release upload "$TAG" "$staging/sbom.json" "$staging/SHA256SUMS" --repo "${GITHUB_REPOSITORY}" --clobber

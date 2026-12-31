@@ -171,9 +171,12 @@ jobs:
           cp dist/packages/precono.rb dist/packages/scoop-precono.json dist/release/
           (cd dist/release && sha256sum -- *.tar.gz *.mcpb sbom.json precono.rb scoop-precono.json install.sh > SHA256SUMS)
       - name: Attest release assets
+        id: attest
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: dist/release/*
+      - name: Stage provenance attestation bundle
+        run: cp "${{ steps.attest.outputs.bundle-path }}" dist/release/provenance.sigstore.json
       - name: Create GitHub release and attach binaries
         env:
           GH_TOKEN: ${{ github.token }}

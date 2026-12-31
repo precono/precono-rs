@@ -1,13 +1,13 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:slim-bookworm AS build
+FROM rust:slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY precono-schema ./precono-schema
 RUN cargo build --release --locked --bin preconod
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG VERSION=dev
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/precono/precono-rs"

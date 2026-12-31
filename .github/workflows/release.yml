@@ -93,7 +93,7 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: dist/*.tar.gz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.target }}
           path: dist/*.tar.gz
@@ -114,7 +114,7 @@ jobs:
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           scripts/build-mcpb.sh "$version" dist "dist/precono-mcp-${version}.mcpb"
           sha256sum "dist/precono-mcp-${version}.mcpb"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: mcpb
           path: dist/*.mcpb
@@ -134,7 +134,7 @@ jobs:
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           python3 scripts/generate-package-metadata.py "$version" dist dist/packages
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packages
           path: dist/packages/*

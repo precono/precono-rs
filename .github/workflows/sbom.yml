@@ -30,7 +30,7 @@ jobs:
           path: tools
       - name: Generate CycloneDX SBOM
         run: python3 tools/scripts/generate-sbom.py release/Cargo.lock sbom.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sbom
           path: sbom.json

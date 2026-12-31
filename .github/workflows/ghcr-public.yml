@@ -2,12 +2,6 @@ name: Check GHCR image visibility
 
 on:
   workflow_dispatch:
-    inputs:
-      make_public:
-        description: "Attempt to make the container packages public before checking"
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -15,18 +9,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     steps:
-      - name: Make container packages public when requested
-        if: inputs.make_public
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for name in preconod precono-mcp; do
-            gh api --method PATCH "orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${name}" -f visibility=public
-          done
       - name: Check anonymous pullability of published images
         run: |
           status=0
@@ -52,4 +35,3 @@ jobs:
               echo "One or more images are private. Change package visibility to public in the precono organization package settings. The MCPB bundle on GitHub Releases is public and is the package published to the MCP Registry."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"

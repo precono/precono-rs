@@ -1,0 +1,25 @@
+name: Verify GHCR package visibility control
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Read and update package visibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -x
+          gh api "orgs/${GITHUB_REPOSITORY_OWNER}/packages?package_type=container&per_page=100" || true
+          for pkg in preconod precono-mcp; do
+            gh api "orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}" || true
+            gh api --method PATCH "orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}" -f visibility=public || true
+          done

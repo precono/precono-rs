@@ -539,10 +539,12 @@ cargo clippy --all-targets -- -D warnings
   `Cargo.lock`, and GitHub build-provenance attestations covering the
   archives, MCPB bundle, package metadata, installer, SBOM and checksum
   manifest.
-- **Docker** — the Release workflow publishes `ghcr.io/precono/preconod`
-  (`:latest` and the version tag) and `ghcr.io/precono/precono-mcp`. GHCR
-  images are private until an organization owner makes the packages public in
-  the GitHub package settings.
+- **Docker** — the Release workflow publishes multi-architecture
+  (`linux/amd64`, `linux/arm64`) `ghcr.io/precono/preconod` (`:latest` and the
+  version tag) and `ghcr.io/precono/precono-mcp` images with BuildKit SBOM and
+  provenance attestations; images run as numeric UID/GID `10001:10001` and
+  carry OCI version/revision labels. GHCR images are private until an
+  organization owner makes the packages public in the GitHub package settings.
 - **MCPB / MCP Registry** — every GitHub release attaches
   `precono-mcp-<version>.mcpb` (universal macOS/Linux/Windows bundle, built
   reproducibly with fixed timestamps and sorted entries); the MCP Registry

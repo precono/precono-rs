@@ -40,6 +40,23 @@ jobs:
           python3 scripts/check-release-metadata.py
           bash scripts/test-release-metadata.sh
 
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Build preconod image
+        run: docker build -t precono/preconod:ci .
+      - name: Build precono-mcp image
+        run: docker build -f Dockerfile.mcp -t precono/precono-mcp:ci .
+      - name: Smoke-test images
+        run: |
+          docker run --rm precono/preconod:ci --help >/dev/null
+          docker run --rm precono/precono-mcp:ci --help >/dev/null
+          test "$(docker image inspect precono/preconod:ci --format '{{.Config.User}}')" = "10001:10001"
+          test "$(docker image inspect precono/precono-mcp:ci --format '{{.Config.User}}')" = "10001:10001"
+
   package:
     runs-on: ubuntu-latest
     steps:

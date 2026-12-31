@@ -224,6 +224,7 @@ precono profile validate|digest|trust ...
 precono schema [NAME]
 precono init [--dir DIR] [--force] [--preset NAME]...
 precono doctor [--config FILE] [--dir DIR] [--json]
+precono completions bash|zsh|fish|powershell
 precono version
 precono migrate FILE
 precono fix [--unsafe] [--in-place|--diff] [--verify CHECK] DIAGNOSTICS_FILE ARTIFACT_FILE...
@@ -278,6 +279,9 @@ precono repair --check NAME [--max-rounds N] [--config FILE] [--output FILE]
   looks up each check command on `PATH` (or relative to the working directory),
   reports baseline status and exits `1` on any error. `--json` prints a
   canonical JSON report.
+- `completions SHELL` prints a completion script for `bash`, `zsh`, `fish` or
+  `powershell` to stdout, covering top-level commands, subcommands and common
+  options.
 - `version` (and `--version`) prints the crate version.
 - `migrate FILE` migrates a schema 0.1/0.2 document to 0.3.0 (including the
   Location `document`/`element_id`/`line`/`column`/`span` mapping) and prints
@@ -561,12 +565,14 @@ cargo clippy --all-targets -- -D warnings
   reproducibly with fixed timestamps and sorted entries); the MCP Registry
   entry `io.github.precono/precono-mcp` (`server.json`) is published from it
   by `.github/workflows/mcp-registry.yml` after each release.
-- **Homebrew / Scoop** — every GitHub release attaches `precono.rb` and
-  `scoop-precono.json` generated from the release archives; when
+- **Homebrew / Scoop** — install with `brew install precono/tap/precono` or
+  `scoop bucket add precono https://github.com/precono/scoop-bucket` followed
+  by `scoop install precono`. Every GitHub release attaches `precono.rb` and
+  `scoop-precono.json` generated from the release archives; the
+  `precono/homebrew-tap` and `precono/scoop-bucket` repositories sync their
+  formula/manifest from the latest release on a schedule, and when
   `HOMEBREW_TAP_TOKEN`/`SCOOP_BUCKET_TOKEN` secrets are configured the Release
-  workflow updates the `precono/homebrew-tap` formula and
-  `precono/scoop-bucket` manifest, otherwise the package metadata is skipped
-  without failing the release.
+  workflow updates them immediately as well.
 - **GitHub Actions** — composite action in this repository (`action.yml`):
   `uses: precono/precono-rs@<tag>` with `mode: collect` runs configured checks
   or ingests `from` artifacts (`sarif`/`github-annotations`), writes

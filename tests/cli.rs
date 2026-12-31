@@ -888,3 +888,42 @@ fn doctor_reports_missing_config() {
     assert_eq!(code(&output), 1);
     assert!(stderr(&output).contains("no .precono/config.json found"));
 }
+
+#[test]
+fn completions_print_supported_shell_scripts() {
+    for (shell, marker) in [
+        ("bash", "complete -F _precono_completions precono"),
+        ("zsh", "#compdef precono"),
+        ("fish", "complete -c precono"),
+        (
+            "powershell",
+            "Register-ArgumentCompleter -Native -CommandName precono",
+        ),
+    ] {
+        let output = run_strs(&["completions", shell]);
+        assert_eq!(code(&output), 0, "shell {shell}: {}", stderr(&output));
+        let script = stdout(&output);
+        assert!(script.contains(marker), "{shell} missing {marker}");
+        for command in ["validate", "doctor", "init", "completions", "repair"] {
+            assert!(
+                script.contains(command),
+                "{shell} completion missing {command}"
+            );
+        }
+    }
+    let output = run_strs(&["completions", "nope"]);
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("unsupported shell"));
+    let output = run_strs(&["completions"]);
+    assert_eq!(code(&output), 2);
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn completions_help_lists_supported_shells() {
+    let output = run_strs(&["completions", "--help"]);
+    assert_eq!(code(&output), 0);
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        assert!(stdout(&output).contains(shell));
+    }
+}

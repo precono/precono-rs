@@ -4,7 +4,7 @@
 //! precono validate [--profile FILE]... [--registry FILE]... [--strict] FILE...
 //! precono canonicalize FILE
 //! precono collect --merge [--profile FILE]... [--registry FILE]... [--strict] [--output FILE] FILE...
-//! precono init / doctor / run / report / profile / repair / fix / migrate / schema / version
+//! precono init / doctor / run / report / profile / repair / fix / migrate / schema / completions / version
 //! ```
 //!
 //! Exit codes: 0 ok, 1 validation/parse error, 2 usage/IO error.
@@ -49,6 +49,7 @@ Commands:
   schema        List or print embedded schema, vocabulary and manifest JSON
   init          Create .precono/config.json with detected checks
   doctor        Check project config, presets, commands and baseline
+  completions   Print a shell completion script (bash, zsh, fish, powershell)
   version       Show the precono version
   migrate       Migrate a schema 0.1/0.2 document to schema 0.3.0
   fix           Apply machine-applicable fix edits to source files
@@ -85,6 +86,7 @@ fn run(args: &[String]) -> i32 {
         Some("repair") => run_repair(&args[1..]),
         Some("init") => run_init(&args[1..]),
         Some("doctor") => run_doctor(&args[1..]),
+        Some("completions") => run_completions(&args[1..]),
         Some(other) => {
             eprintln!("precono: unknown command: {other}");
             eprint!("{}", usage());
@@ -844,6 +846,192 @@ Options:
   -h, --help       Show this help
 "
     .to_string()
+}
+
+fn completions_usage() -> String {
+    "Usage: precono completions SHELL
+
+Print a shell completion script for SHELL to stdout.
+
+Supported shells: bash, zsh, fish, powershell
+
+Examples:
+  precono completions bash > /etc/bash_completion.d/precono
+  precono completions zsh > ~/.zsh/completions/_precono
+  precono completions fish > ~/.config/fish/completions/precono.fish
+"
+    .to_string()
+}
+
+fn bash_completions() -> &'static str {
+    r#"# bash completion for precono
+_precono_completions() {
+  local cur cmd opts
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  if [ "${COMP_CWORD}" -eq 1 ]; then
+    COMPREPLY=( $(compgen -W "validate canonicalize collect run report profile schema init doctor completions version migrate fix repair help" -- "${cur}") )
+    return 0
+  fi
+  cmd="${COMP_WORDS[1]}"
+  case "${cmd}" in
+    profile)
+      COMPREPLY=( $(compgen -W "validate digest trust" -- "${cur}") )
+      return 0
+      ;;
+    completions)
+      COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "${cur}") )
+      return 0
+      ;;
+    schema)
+      COMPREPLY=( $(compgen -W "diagnostic location channel log_event diagnostics profile dictionary provenance stream_envelope policy enums dictionary_data manifest" -- "${cur}") )
+      return 0
+      ;;
+  esac
+  if [[ "${cur}" == -* ]]; then
+    case "${cmd}" in
+      validate) opts="--profile --registry --strict -h --help" ;;
+      collect) opts="--merge --from --output --profile --registry --strict --baseline --update-baseline --diff-out --changed-files --diff-base --include-unchanged --max-classification --redaction-mode -h --help" ;;
+      run) opts="--preset --check --all-checks --config --profile --registry --strict --output -h --help" ;;
+      report) opts="--format --budget --output --profile --registry --strict --baseline --update-baseline --diff-out --changed-files --diff-base --include-unchanged --max-classification --redaction-mode -h --help" ;;
+      init) opts="--dir --preset --force -h --help" ;;
+      doctor) opts="--config --dir --json -h --help" ;;
+      fix) opts="--unsafe --in-place --diff --verify --config -h --help" ;;
+      repair) opts="--check --max-rounds --config --output --unsafe -h --help" ;;
+      *) opts="-h --help" ;;
+    esac
+    COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+    return 0
+  fi
+  COMPREPLY=( $(compgen -f -- "${cur}") )
+}
+complete -F _precono_completions precono
+"#
+}
+
+fn zsh_completions() -> &'static str {
+    r#"#compdef precono
+
+_precono() {
+  local -a commands
+  commands=(
+    'validate:Validate Precono JSON documents'
+    'canonicalize:Print RFC 8785 canonical JSON'
+    'collect:Collect Diagnostic messages'
+    'run:Run a tool and normalize its output'
+    'report:Render diagnostics as reports or projections'
+    'profile:Validate profiles, compute digests or check trust'
+    'schema:List or print embedded schema documents'
+    'init:Create .precono/config.json with detected checks'
+    'doctor:Check project config, presets, commands and baseline'
+    'completions:Print a shell completion script'
+    'version:Show the precono version'
+    'migrate:Migrate a schema 0.1/0.2 document'
+    'fix:Apply machine-applicable fix edits'
+    'repair:Run checks, apply safe fixes and verify'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' commands
+    return
+  fi
+  case "$words[2]" in
+    profile) _values 'profile command' validate digest trust ;;
+    completions) _values 'shell' bash zsh fish powershell ;;
+    schema) _values 'schema target' diagnostic location channel log_event diagnostics profile dictionary provenance stream_envelope policy enums dictionary_data manifest ;;
+    *) _files ;;
+  esac
+}
+compdef _precono precono
+"#
+}
+
+fn fish_completions() -> &'static str {
+    r#"# fish completion for precono
+complete -c precono -f -n '__fish_use_subcommand' -a 'validate' -d 'Validate Precono JSON documents'
+complete -c precono -f -n '__fish_use_subcommand' -a 'canonicalize' -d 'Print RFC 8785 canonical JSON'
+complete -c precono -f -n '__fish_use_subcommand' -a 'collect' -d 'Collect Diagnostic messages'
+complete -c precono -f -n '__fish_use_subcommand' -a 'run' -d 'Run a tool and normalize its output'
+complete -c precono -f -n '__fish_use_subcommand' -a 'report' -d 'Render diagnostics as reports or projections'
+complete -c precono -f -n '__fish_use_subcommand' -a 'profile' -d 'Validate profiles, compute digests or check trust'
+complete -c precono -f -n '__fish_use_subcommand' -a 'schema' -d 'List or print embedded schema documents'
+complete -c precono -f -n '__fish_use_subcommand' -a 'init' -d 'Create .precono/config.json with detected checks'
+complete -c precono -f -n '__fish_use_subcommand' -a 'doctor' -d 'Check project config, presets, commands and baseline'
+complete -c precono -f -n '__fish_use_subcommand' -a 'completions' -d 'Print a shell completion script'
+complete -c precono -f -n '__fish_use_subcommand' -a 'version' -d 'Show the precono version'
+complete -c precono -f -n '__fish_use_subcommand' -a 'migrate' -d 'Migrate a schema 0.1/0.2 document'
+complete -c precono -f -n '__fish_use_subcommand' -a 'fix' -d 'Apply machine-applicable fix edits'
+complete -c precono -f -n '__fish_use_subcommand' -a 'repair' -d 'Run checks, apply safe fixes and verify'
+complete -c precono -f -n '__fish_seen_subcommand_from profile' -a 'validate digest trust'
+complete -c precono -f -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
+complete -c precono -f -n '__fish_seen_subcommand_from schema' -a 'diagnostic location channel log_event diagnostics profile dictionary provenance stream_envelope policy enums dictionary_data manifest'
+complete -c precono -n '__fish_seen_subcommand_from init' -l dir -r -d 'Project directory'
+complete -c precono -n '__fish_seen_subcommand_from init' -l preset -r -d 'Preset check name'
+complete -c precono -n '__fish_seen_subcommand_from init' -l force -d 'Overwrite existing config'
+complete -c precono -n '__fish_seen_subcommand_from doctor' -l config -r -d 'Config file'
+complete -c precono -n '__fish_seen_subcommand_from doctor' -l dir -r -d 'Directory to search from'
+complete -c precono -n '__fish_seen_subcommand_from doctor' -l json -d 'JSON report'
+complete -c precono -n '__fish_seen_subcommand_from fix' -l in-place -d 'Rewrite files in place'
+complete -c precono -n '__fish_seen_subcommand_from fix' -l diff -d 'Print a unified diff'
+complete -c precono -n '__fish_seen_subcommand_from fix' -l verify -r -d 'Verify with a configured check'
+complete -c precono -n '__fish_seen_subcommand_from repair' -l check -r -d 'Configured check name'
+"#
+}
+
+fn powershell_completions() -> &'static str {
+    r#"# PowerShell completion for precono
+Register-ArgumentCompleter -Native -CommandName precono -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $commands = @(
+        'validate', 'canonicalize', 'collect', 'run', 'report', 'profile',
+        'schema', 'init', 'doctor', 'completions', 'version', 'migrate',
+        'fix', 'repair'
+    )
+    $elements = $commandAst.CommandElements
+    if ($elements.Count -le 2) {
+        $commands | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+        }
+        return
+    }
+    $subcommand = $elements[1].Value
+    $values = switch ($subcommand) {
+        'profile' { @('validate', 'digest', 'trust') }
+        'completions' { @('bash', 'zsh', 'fish', 'powershell') }
+        'schema' { @('diagnostic', 'location', 'channel', 'log_event', 'diagnostics', 'profile', 'dictionary', 'provenance', 'stream_envelope', 'policy', 'enums', 'dictionary_data', 'manifest') }
+        default { @() }
+    }
+    $values | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+"#
+}
+
+fn run_completions(args: &[String]) -> i32 {
+    match args {
+        [arg] if arg.as_str() == "-h" || arg.as_str() == "--help" => {
+            print!("{}", completions_usage());
+            EXIT_OK
+        }
+        [shell] => {
+            let script = match shell.as_str() {
+                "bash" => bash_completions(),
+                "zsh" => zsh_completions(),
+                "fish" => fish_completions(),
+                "powershell" => powershell_completions(),
+                other => {
+                    eprintln!("precono completions: unsupported shell: {other}");
+                    eprint!("{}", completions_usage());
+                    return EXIT_USAGE;
+                }
+            };
+            print!("{script}");
+            EXIT_OK
+        }
+        _ => {
+            eprint!("{}", completions_usage());
+            EXIT_USAGE
+        }
+    }
 }
 
 fn init_usage() -> String {

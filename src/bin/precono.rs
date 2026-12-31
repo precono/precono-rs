@@ -4,7 +4,7 @@
 //! precono validate [--profile FILE]... [--registry FILE]... [--strict] FILE...
 //! precono canonicalize FILE
 //! precono collect --merge [--profile FILE]... [--registry FILE]... [--strict] [--output FILE] FILE...
-//! precono run / report / profile / repair / fix / migrate / schema / version
+//! precono init / doctor / run / report / profile / repair / fix / migrate / schema / version
 //! ```
 //!
 //! Exit codes: 0 ok, 1 validation/parse error, 2 usage/IO error.
@@ -27,6 +27,7 @@ use precono::{
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -46,6 +47,8 @@ Commands:
   report        Render diagnostics as agent context or CI-native projections
   profile       Validate profiles, compute digests or check profile trust
   schema        List or print embedded schema, vocabulary and manifest JSON
+  init          Create .precono/config.json with detected checks
+  doctor        Check project config, presets, commands and baseline
   version       Show the precono version
   migrate       Migrate a schema 0.1/0.2 document to schema 0.3.0
   fix           Apply machine-applicable fix edits to source files
@@ -80,6 +83,8 @@ fn run(args: &[String]) -> i32 {
         Some("migrate") => run_migrate(&args[1..]),
         Some("fix") => run_fix(&args[1..]),
         Some("repair") => run_repair(&args[1..]),
+        Some("init") => run_init(&args[1..]),
+        Some("doctor") => run_doctor(&args[1..]),
         Some(other) => {
             eprintln!("precono: unknown command: {other}");
             eprint!("{}", usage());
@@ -839,6 +844,521 @@ Options:
   -h, --help       Show this help
 "
     .to_string()
+}
+
+fn init_usage() -> String {
+    "Usage: precono init [options]
+
+Create .precono/config.json in the project directory with checks detected from
+Cargo.toml, pyproject.toml/setup.py/requirements.txt, package.json and go.mod.
+Refuses to overwrite an existing config unless --force is given.
+
+Options:
+  --dir DIR        Project directory (default: current directory)
+  --preset NAME    Add a preset check instead of auto-detection (repeatable):
+                   cargo-json, clippy, eslint, ruff, mypy, pyright or go-vet
+  --force          Overwrite an existing .precono/config.json
+  -h, --help       Show this help
+"
+    .to_string()
+}
+
+#[derive(Clone, Copy)]
+struct InitTemplate {
+    name: &'static str,
+    preset: &'static str,
+    command: &'static [&'static str],
+    description: &'static str,
+}
+
+fn preset_template(preset: &str) -> Option<InitTemplate> {
+    let template = match preset {
+        "cargo-json" => InitTemplate {
+            name: "rust",
+            preset: "cargo-json",
+            command: &["cargo", "check", "--message-format=json"],
+            description: "Rust compiler diagnostics",
+        },
+        "clippy" => InitTemplate {
+            name: "clippy",
+            preset: "clippy",
+            command: &["cargo", "clippy", "--message-format=json"],
+            description: "Rust Clippy diagnostics",
+        },
+        "eslint" => InitTemplate {
+            name: "eslint",
+            preset: "eslint",
+            command: &["npx", "eslint", "--format", "json", "."],
+            description: "ESLint diagnostics",
+        },
+        "ruff" => InitTemplate {
+            name: "ruff",
+            preset: "ruff",
+            command: &["ruff", "check", "--output-format", "json", "."],
+            description: "Ruff lint diagnostics",
+        },
+        "mypy" => InitTemplate {
+            name: "mypy",
+            preset: "mypy",
+            command: &["mypy", "--output", "json", "."],
+            description: "Mypy type diagnostics",
+        },
+        "pyright" => InitTemplate {
+            name: "pyright",
+            preset: "pyright",
+            command: &["pyright", "--outputjson"],
+            description: "Pyright type diagnostics",
+        },
+        "go-vet" => InitTemplate {
+            name: "go-vet",
+            preset: "go-vet",
+            command: &["go", "vet", "./..."],
+            description: "Go vet diagnostics",
+        },
+        _ => return None,
+    };
+    Some(template)
+}
+
+fn run_init(args: &[String]) -> i32 {
+    let mut dir = PathBuf::from(".");
+    let mut force = false;
+    let mut presets: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-h" | "--help" => {
+                print!("{}", init_usage());
+                return EXIT_OK;
+            }
+            "--dir" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono init: --dir requires a DIR");
+                    return EXIT_USAGE;
+                };
+                dir = PathBuf::from(value);
+            }
+            "--force" => force = true,
+            "--preset" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono init: --preset requires a NAME");
+                    return EXIT_USAGE;
+                };
+                presets.push(value.clone());
+            }
+            other if other.starts_with('-') => {
+                eprintln!("precono init: unknown option: {other}");
+                eprint!("{}", init_usage());
+                return EXIT_USAGE;
+            }
+            other => {
+                eprintln!("precono init: unexpected argument: {other}");
+                eprint!("{}", init_usage());
+                return EXIT_USAGE;
+            }
+        }
+        index += 1;
+    }
+    let root = match std::fs::canonicalize(&dir) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("precono init: cannot access {}: {error}", dir.display());
+            return EXIT_USAGE;
+        }
+    };
+    if !root.is_dir() {
+        eprintln!("precono init: {} is not a directory", root.display());
+        return EXIT_USAGE;
+    }
+    let config_path = root.join(".precono").join("config.json");
+    if config_path.exists() && !force {
+        eprintln!(
+            "precono init: {} already exists (use --force to overwrite)",
+            config_path.display()
+        );
+        return EXIT_USAGE;
+    }
+    let mut templates: Vec<InitTemplate> = Vec::new();
+    if presets.is_empty() {
+        if root.join("Cargo.toml").is_file() {
+            templates.push(preset_template("cargo-json").expect("cargo-json template"));
+        }
+        if root.join("pyproject.toml").is_file()
+            || root.join("setup.py").is_file()
+            || root.join("requirements.txt").is_file()
+        {
+            templates.push(preset_template("ruff").expect("ruff template"));
+        }
+        if root.join("package.json").is_file() {
+            templates.push(preset_template("eslint").expect("eslint template"));
+        }
+        if root.join("go.mod").is_file() {
+            templates.push(preset_template("go-vet").expect("go-vet template"));
+        }
+    } else {
+        for preset in &presets {
+            let Some(template) = preset_template(preset) else {
+                if ["sarif", "gcc", "clang"].contains(&preset.as_str()) {
+                    eprintln!(
+                        "precono init: preset `{preset}` requires an explicit command; add it to {} manually",
+                        config_path.display()
+                    );
+                } else {
+                    eprintln!(
+                        "precono init: unknown preset `{preset}`; supported detection presets: cargo-json, clippy, eslint, ruff, mypy, pyright, go-vet"
+                    );
+                }
+                return EXIT_USAGE;
+            };
+            if templates
+                .iter()
+                .any(|existing| existing.name == template.name)
+            {
+                eprintln!(
+                    "precono init: duplicate check name `{}` for preset `{preset}`",
+                    template.name
+                );
+                return EXIT_USAGE;
+            }
+            templates.push(template);
+        }
+    }
+    let mut checks = serde_json::Map::new();
+    for template in &templates {
+        checks.insert(
+            template.name.to_string(),
+            serde_json::json!({
+                "preset": template.preset,
+                "command": template.command,
+                "description": template.description
+            }),
+        );
+    }
+    let mut object = serde_json::Map::new();
+    object.insert("config_version".to_string(), serde_json::json!(1));
+    object.insert(
+        "baseline".to_string(),
+        serde_json::json!(".precono/baseline.json"),
+    );
+    object.insert("checks".to_string(), Value::Object(checks));
+    let value = Value::Object(object);
+    if let Err(message) = ProjectConfig::from_value(&value, root.clone(), config_path.clone()) {
+        eprintln!("precono init: generated config is invalid: {message}");
+        return EXIT_USAGE;
+    }
+    if let Some(parent) = config_path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            eprintln!("precono init: cannot create {}: {error}", parent.display());
+            return EXIT_USAGE;
+        }
+    }
+    let mut text = serde_json::to_string_pretty(&value).expect("config serializes");
+    text.push('\n');
+    if let Err(error) = precono::workspace::write_atomic(&config_path, text.as_bytes()) {
+        eprintln!("precono init: {error}");
+        return EXIT_USAGE;
+    }
+    println!("precono init: wrote {}", config_path.display());
+    if templates.is_empty() {
+        println!(
+            "precono init: no checks detected; edit {} or re-run with --preset NAME",
+            config_path.display()
+        );
+    } else {
+        let names: Vec<&str> = templates.iter().map(|template| template.name).collect();
+        println!(
+            "precono init: configured {} check(s): {}",
+            templates.len(),
+            names.join(", ")
+        );
+    }
+    println!(
+        "precono init: next: precono doctor --config {}",
+        config_path.display()
+    );
+    EXIT_OK
+}
+
+fn doctor_usage() -> String {
+    "Usage: precono doctor [options]
+
+Check the project config, presets, configured check commands and baseline
+location. Exits 1 when a check has an error.
+
+Options:
+  --config FILE    Path to .precono/config.json (default: search upward)
+  --dir DIR        Directory to start the config search from
+  --json           Print a canonical JSON report instead of text
+  -h, --help       Show this help
+"
+    .to_string()
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
+fn find_executable(name: &str, cwd: &Path) -> Option<PathBuf> {
+    if name.contains('/') || name.contains('\\') {
+        let candidate = if Path::new(name).is_absolute() {
+            PathBuf::from(name)
+        } else {
+            cwd.join(name)
+        };
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+    let path = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let extensions =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for extension in extensions.split(';') {
+                if extension.is_empty() {
+                    continue;
+                }
+                let candidate = directory.join(format!("{name}{extension}"));
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_doctor(args: &[String]) -> i32 {
+    let mut config_arg: Option<String> = None;
+    let mut dir_arg: Option<PathBuf> = None;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-h" | "--help" => {
+                print!("{}", doctor_usage());
+                return EXIT_OK;
+            }
+            "--config" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono doctor: --config requires a FILE");
+                    return EXIT_USAGE;
+                };
+                config_arg = Some(value.clone());
+            }
+            "--dir" => {
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("precono doctor: --dir requires a DIR");
+                    return EXIT_USAGE;
+                };
+                dir_arg = Some(PathBuf::from(value));
+            }
+            "--json" => json_output = true,
+            other if other.starts_with('-') => {
+                eprintln!("precono doctor: unknown option: {other}");
+                eprint!("{}", doctor_usage());
+                return EXIT_USAGE;
+            }
+            other => {
+                eprintln!("precono doctor: unexpected argument: {other}");
+                eprint!("{}", doctor_usage());
+                return EXIT_USAGE;
+            }
+        }
+        index += 1;
+    }
+    let config_path = if let Some(path) = config_arg {
+        PathBuf::from(path)
+    } else {
+        let start = dir_arg
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        match ProjectConfig::find_from(&start) {
+            Some(path) => path,
+            None => {
+                let message = format!(
+                    "no .precono/config.json found from {} (run precono init first)",
+                    start.display()
+                );
+                if json_output {
+                    let report = serde_json::json!({
+                        "ok": false,
+                        "schema_version": precono::SCHEMA_VERSION,
+                        "errors": [message],
+                        "warnings": []
+                    });
+                    println!("{}", canonical_json(&report));
+                } else {
+                    eprintln!("precono doctor: {message}");
+                }
+                return EXIT_INVALID;
+            }
+        }
+    };
+    let config = match ProjectConfig::load(&config_path, None) {
+        Ok(config) => config,
+        Err(message) => {
+            if json_output {
+                let report = serde_json::json!({
+                    "ok": false,
+                    "config": config_path.display().to_string(),
+                    "schema_version": precono::SCHEMA_VERSION,
+                    "errors": [message],
+                    "warnings": []
+                });
+                println!("{}", canonical_json(&report));
+            } else {
+                eprintln!("precono doctor: {message}");
+            }
+            return EXIT_INVALID;
+        }
+    };
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut check_reports: Vec<Value> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut ok_count = 2usize;
+    lines.push("precono doctor".to_string());
+    lines.push(format!(
+        "  schema: {} (ok; {} embedded targets)",
+        precono::SCHEMA_VERSION,
+        precono::EMBEDDED_SCHEMA_TARGETS.len()
+    ));
+    lines.push(format!("  config: {} (ok)", config.config_path.display()));
+    for check in config.checks.values() {
+        let cwd = match config.resolve_cwd(check) {
+            Ok(cwd) => cwd,
+            Err(message) => {
+                let line = format!("check `{}`: {message}", check.name);
+                errors.push(line.clone());
+                lines.push(format!(
+                    "  check {} ({}): error - {}",
+                    check.name, check.preset, message
+                ));
+                check_reports.push(serde_json::json!({
+                    "name": check.name,
+                    "preset": check.preset,
+                    "command": check.command,
+                    "status": "error",
+                    "message": message
+                }));
+                continue;
+            }
+        };
+        let executable = find_executable(&check.command[0], &cwd);
+        let (status, message) = match &executable {
+            Some(path) => (
+                "ok",
+                format!("`{}` found at {}", check.command[0], path.display()),
+            ),
+            None => (
+                "error",
+                format!(
+                    "command `{}` not found on PATH or relative to cwd",
+                    check.command[0]
+                ),
+            ),
+        };
+        if status == "ok" {
+            ok_count += 1;
+        } else {
+            errors.push(format!("check `{}`: {message}", check.name));
+        }
+        let mut report = serde_json::json!({
+            "name": check.name,
+            "preset": check.preset,
+            "command": check.command,
+            "status": status,
+            "message": message
+        });
+        if let Some(path) = &executable {
+            report["executable"] = serde_json::json!(path.display().to_string());
+        }
+        if let Some(adapter) = &check.adapter {
+            report["adapter_format"] = serde_json::json!(adapter.format);
+        }
+        check_reports.push(report);
+        lines.push(format!(
+            "  check {} ({}): {} - {}",
+            check.name, check.preset, status, message
+        ));
+    }
+    let baseline_path = config.baseline_path();
+    let (baseline_status, baseline_message) = if config.baseline.is_none()
+        && !baseline_path.exists()
+    {
+        ("ok", "no baseline configured (optional)".to_string())
+    } else if baseline_path.is_file() {
+        ("ok", "baseline file exists".to_string())
+    } else {
+        let message = format!(
+            "baseline file {} does not exist yet (create it with precono collect --merge --update-baseline)",
+            baseline_path.display()
+        );
+        warnings.push(message.clone());
+        ok_count += 1;
+        ("warning", message)
+    };
+    if baseline_status == "ok" {
+        ok_count += 1;
+    }
+    lines.push(format!(
+        "  baseline: {} ({} - {})",
+        baseline_path.display(),
+        baseline_status,
+        baseline_message
+    ));
+    let report = serde_json::json!({
+        "ok": errors.is_empty(),
+        "root": config.root_dir.display().to_string(),
+        "config": config.config_path.display().to_string(),
+        "schema_version": precono::SCHEMA_VERSION,
+        "checks": check_reports,
+        "baseline": {
+            "path": baseline_path.display().to_string(),
+            "status": baseline_status,
+            "message": baseline_message
+        },
+        "errors": errors,
+        "warnings": warnings
+    });
+    if json_output {
+        println!("{}", canonical_json(&report));
+    } else {
+        for line in &lines {
+            println!("{line}");
+        }
+        println!(
+            "Summary: {} ok, {} error(s), {} warning(s)",
+            ok_count,
+            errors.len(),
+            warnings.len()
+        );
+    }
+    if errors.is_empty() {
+        EXIT_OK
+    } else {
+        EXIT_INVALID
+    }
 }
 
 fn run_validate(args: &[String]) -> i32 {

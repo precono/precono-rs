@@ -35,7 +35,7 @@ The name comes from Latin *praeco* — herald.
 | Path | Purpose |
 |---|---|
 | `src/` | Engine crate: one module per type, `schema.rs` validation engine. |
-| `src/bin/precono.rs` | CLI: `validate`, `canonicalize`, `collect`, `run`, `report`, `profile`, `schema`, `version`, `migrate`, `fix`, `repair`. |
+| `src/bin/precono.rs` | CLI: `validate`, `canonicalize`, `collect`, `run`, `report`, `profile`, `schema`, `init`, `doctor`, `version`, `migrate`, `fix`, `repair`. |
 | `src/bin/preconod.rs` | Local stream aggregator: JSONL envelopes to text/jsonl/sarif/otlp/otlp-http/otlp-proto/agent/CI sinks, with policy evaluation, classification boundaries and retrying HTTP delivery. |
 | `src/bin/precono_lsp.rs` | Reference LSP 3.18 server: pull/push diagnostics, incremental sync and quickfix code actions. |
 | `src/bin/precono_mcp.rs` | MCP server (stdio and optional stateless HTTP; 2026-07-28 + legacy): schema validation, migration, fixes, agent context, CI outputs, schema resources, prompts, workspace checks and consent-gated repair. |
@@ -222,6 +222,8 @@ precono run [--preset NAME | --check NAME | --all-checks] [options]
 precono report --format FORMAT [options] FILE...
 precono profile validate|digest|trust ...
 precono schema [NAME]
+precono init [--dir DIR] [--force] [--preset NAME]...
+precono doctor [--config FILE] [--dir DIR] [--json]
 precono version
 precono migrate FILE
 precono fix [--unsafe] [--in-place|--diff] [--verify CHECK] DIAGNOSTICS_FILE ARTIFACT_FILE...
@@ -267,6 +269,15 @@ precono repair --check NAME [--max-rounds N] [--config FILE] [--output FILE]
   log_event, diagnostics, profile, dictionary, provenance, stream_envelope,
   policy, enums, dictionary_data, manifest); `schema NAME` prints one embedded
   JSON document (exit `2` on an unknown name).
+- `init` creates `.precono/config.json` with checks detected from `Cargo.toml`,
+  Python project files, `package.json` and `go.mod` (or from repeatable
+  `--preset` names), includes the default baseline path, validates the
+  generated config and refuses to overwrite an existing file without
+  `--force`.
+- `doctor` validates the project config, resolves each check working directory,
+  looks up each check command on `PATH` (or relative to the working directory),
+  reports baseline status and exits `1` on any error. `--json` prints a
+  canonical JSON report.
 - `version` (and `--version`) prints the crate version.
 - `migrate FILE` migrates a schema 0.1/0.2 document to 0.3.0 (including the
   Location `document`/`element_id`/`line`/`column`/`span` mapping) and prints

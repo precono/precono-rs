@@ -767,3 +767,124 @@ fn fix_command_applies_edits() {
     assert_eq!(code(&output), 0);
     assert_eq!(fs::read_to_string(&artifact).unwrap(), "goodbye world");
 }
+
+#[test]
+fn init_detects_project_checks_and_refuses_overwrite() {
+    let dir = TempDir::new("init");
+    dir.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    dir.write("package.json", "{\"name\":\"demo\"}\n");
+    let output = run_strs(&["init", "--dir", &path_str(dir.path())]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("configured 2 check(s)"));
+    let config_path = dir.join(".precono/config.json");
+    let config: Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).expect("config")).expect("JSON");
+    assert_eq!(config["config_version"], 1);
+    assert_eq!(config["baseline"], ".precono/baseline.json");
+    assert_eq!(config["checks"]["rust"]["preset"], "cargo-json");
+    assert_eq!(config["checks"]["eslint"]["preset"], "eslint");
+
+    let original = fs::read_to_string(&config_path).expect("config");
+    let output = run_strs(&["init", "--dir", &path_str(dir.path())]);
+    assert_eq!(code(&output), 2);
+    assert!(stderr(&output).contains("already exists"));
+    assert_eq!(fs::read_to_string(&config_path).expect("config"), original);
+
+    let output = run_strs(&[
+        "init",
+        "--dir",
+        &path_str(dir.path()),
+        "--force",
+        "--preset",
+        "ruff",
+    ]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let config: Value =
+        serde_json::from_str(&fs::read_to_string(&config_path).expect("config")).expect("JSON");
+    assert_eq!(config["checks"]["ruff"]["preset"], "ruff");
+    assert!(config["checks"].get("rust").is_none());
+}
+
+#[test]
+fn init_creates_valid_empty_config_when_nothing_is_detected() {
+    let dir = TempDir::new("init-empty");
+    let output = run_strs(&["init", "--dir", &path_str(dir.path())]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    assert!(stdout(&output).contains("no checks detected"));
+    let config: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join(".precono/config.json")).expect("config"),
+    )
+    .expect("JSON");
+    assert_eq!(config["checks"], json!({}));
+    let help = run_strs(&["--help"]);
+    assert!(stdout(&help).contains("init"));
+    assert!(stdout(&help).contains("doctor"));
+}
+
+#[test]
+fn doctor_reports_ok_for_existing_command_and_baseline() {
+    let dir = TempDir::new("doctor-ok");
+    let exe = std::env::current_exe().expect("current exe");
+    fs::create_dir_all(dir.join(".precono")).expect("dir");
+    fs::write(dir.join(".precono/baseline.json"), "{}\n").expect("baseline");
+    let config = json!({
+        "config_version": 1,
+        "baseline": ".precono/baseline.json",
+        "checks": {
+            "tool": {
+                "preset": "sarif",
+                "command": [path_str(&exe)],
+                "description": "test tool"
+            }
+        }
+    });
+    let config_path = dir.write(".precono/config.json", &config.to_string());
+    let output = run_strs(&["doctor", "--config", &path_str(&config_path), "--json"]);
+    assert_eq!(code(&output), 0, "stderr: {}", stderr(&output));
+    let report: Value = serde_json::from_str(stdout(&output).trim()).expect("doctor JSON");
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["schema_version"], "0.3.0");
+    assert_eq!(report["checks"][0]["name"], "tool");
+    assert_eq!(report["checks"][0]["status"], "ok");
+    assert_eq!(report["baseline"]["status"], "ok");
+    assert_eq!(report["errors"], json!([]));
+}
+
+#[test]
+fn doctor_fails_on_missing_command_and_warns_for_missing_baseline() {
+    let dir = TempDir::new("doctor-bad");
+    let config = json!({
+        "config_version": 1,
+        "baseline": ".precono/baseline.json",
+        "checks": {
+            "tool": {
+                "preset": "sarif",
+                "command": ["precono-definitely-missing-tool-xyz"]
+            }
+        }
+    });
+    let config_path = dir.write("config.json", &config.to_string());
+    let output = run_strs(&["doctor", "--config", &path_str(&config_path)]);
+    assert_eq!(code(&output), 1);
+    let out = stdout(&output);
+    assert!(out.contains("check tool (sarif): error"), "{out}");
+    assert!(out.contains("Summary:"), "{out}");
+    assert!(stderr(&output).is_empty());
+
+    let output = run_strs(&["doctor", "--config", &path_str(&config_path), "--json"]);
+    assert_eq!(code(&output), 1);
+    let report: Value = serde_json::from_str(stdout(&output).trim()).expect("doctor JSON");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["checks"][0]["status"], "error");
+    assert_eq!(report["baseline"]["status"], "warning");
+    assert_eq!(report["errors"].as_array().map(Vec::len), Some(1));
+    assert_eq!(report["warnings"].as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn doctor_reports_missing_config() {
+    let dir = TempDir::new("doctor-none");
+    let output = run_strs(&["doctor", "--dir", &path_str(dir.path())]);
+    assert_eq!(code(&output), 1);
+    assert!(stderr(&output).contains("no .precono/config.json found"));
+}

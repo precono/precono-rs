@@ -25,7 +25,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Build and push preconod image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -39,7 +39,7 @@ jobs:
             ghcr.io/precono/preconod:${{ steps.version.outputs.version }}
             ghcr.io/precono/preconod:latest
       - name: Build and push precono-mcp image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.mcp

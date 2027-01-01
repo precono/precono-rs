@@ -52,4 +52,30 @@ if PRECONO_VERSION="${version}" \
   echo "precono-install-test: corrupted archive was not rejected" >&2
   exit 1
 fi
+musl_target="x86_64-unknown-linux-musl"
+mkdir -p "${work}/stage-musl/precono-${version}-${musl_target}"
+for binary in precono preconod precono-lsp precono-mcp; do
+  printf '#!/bin/sh\necho %s %s\n' "${binary}" "${version}" \
+    > "${work}/stage-musl/precono-${version}-${musl_target}/${binary}"
+  chmod 0755 "${work}/stage-musl/precono-${version}-${musl_target}/${binary}"
+done
+tar -czf "${work}/release/precono-${version}-${musl_target}.tar.gz" \
+  -C "${work}/stage-musl" "precono-${version}-${musl_target}"
+(
+  cd "${work}/release"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum ./*.tar.gz | sed 's#  \./#  #' > SHA256SUMS
+  else
+    shasum -a 256 ./*.tar.gz > SHA256SUMS
+  fi
+)
+PRECONO_VERSION="${version}" \
+PRECONO_TARGET="${musl_target}" \
+PRECONO_BASE_URL="file://${work}/release" \
+PRECONO_INSTALL_DIR="${work}/musl-bin" \
+  sh "${root}/scripts/install.sh" >/dev/null
+[ "$(${work}/musl-bin/precono)" = "precono ${version}" ] || {
+  echo "precono-install-test: musl target override failed" >&2
+  exit 1
+}
 echo "precono-install-test: OK"

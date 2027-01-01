@@ -28,6 +28,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
+      - name: Test C ABI bindings
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path ffi/Cargo.toml
       - name: Test action and package metadata scripts
         if: runner.os == 'Linux'
         run: |

@@ -522,10 +522,8 @@ the bundle in its `mcpb` job and attaches it to the GitHub release;
 URL and SHA-256) and publishes the registry entry with GitHub OIDC.
 
 The Release workflow also pushes `ghcr.io/precono/preconod` and
-`ghcr.io/precono/precono-mcp` to GHCR. New organization packages are private
-by default; an organization owner must set package visibility to public in the
-package settings before anonymous pulls work (the workflow's `GITHUB_TOKEN`
-cannot change organization package visibility).
+`ghcr.io/precono/precono-mcp` to GHCR. Both container packages are publicly
+pullable, so anonymous `docker pull` works without authentication.
 
 ## Tests
 
@@ -558,8 +556,7 @@ cargo clippy --all-targets -- -D warnings
   (`linux/amd64`, `linux/arm64`) `ghcr.io/precono/preconod` (`:latest` and the
   version tag) and `ghcr.io/precono/precono-mcp` images with BuildKit SBOM and
   provenance attestations; images run as numeric UID/GID `10001:10001` and
-  carry OCI version/revision labels. GHCR images are private until an
-  organization owner makes the packages public in the GitHub package settings.
+  carry OCI version/revision labels. Both images are publicly pullable.
 - **MCPB / MCP Registry** — every GitHub release attaches
   `precono-mcp-<version>.mcpb` (universal macOS/Linux/Windows bundle, built
   reproducibly with fixed timestamps and sorted entries); the MCP Registry

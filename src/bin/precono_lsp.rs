@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `precono-lsp` — a reference Language Server Protocol server over stdio.
 //!
 //! The server validates Precono JSON documents (using the canonical document

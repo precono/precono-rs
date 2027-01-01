@@ -3004,7 +3004,7 @@ fn run_profile(args: &[String]) -> i32 {
             let mut trusted = BTreeMap::new();
             for (key, value) in trusted_object {
                 let Some(digest) = value.as_str() else {
-                    eprintln!("{trusted_path}: digest for `{key}` must be a string");
+                    eprintln!("{trusted_path}: each trusted digest must be a string");
                     return EXIT_INVALID;
                 };
                 trusted.insert(key.clone(), digest.to_string());

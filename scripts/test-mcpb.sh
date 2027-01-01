@@ -11,13 +11,14 @@ targets=(
   aarch64-unknown-linux-gnu
   x86_64-unknown-linux-gnu
   x86_64-pc-windows-msvc
+  aarch64-pc-windows-msvc
 )
 mkdir -p "${work}/artifacts" "${work}/stage"
 for target in "${targets[@]}"; do
   name="precono-mcp"
-  if [ "${target}" = "x86_64-pc-windows-msvc" ]; then
-    name="precono-mcp.exe"
-  fi
+  case "${target}" in
+    *windows*) name="precono-mcp.exe" ;;
+  esac
   mkdir -p "${work}/stage/precono-${version}-${target}"
   printf '#!/bin/sh\necho %s\n' "${target}" > "${work}/stage/precono-${version}-${target}/${name}"
   tar -czf "${work}/artifacts/precono-${version}-${target}.tar.gz" \
@@ -47,6 +48,7 @@ expected = [
     "server/bin/darwin-x64/precono-mcp",
     "server/bin/linux-arm64/precono-mcp",
     "server/bin/linux-x64/precono-mcp",
+    "server/bin/win32-arm64/precono-mcp.exe",
     "server/bin/win32-x64/precono-mcp.exe",
     "server/index.js",
 ]

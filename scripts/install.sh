@@ -5,6 +5,7 @@
 # Environment overrides:
 #   PRECONO_VERSION      release version (default: latest release)
 #   PRECONO_INSTALL_DIR  destination directory (default: ~/.local/bin)
+#   PRECONO_TARGET       override the detected Rust target triple
 set -eu
 
 need() {
@@ -19,17 +20,35 @@ need tar
 
 os="$(uname -s)"
 arch="$(uname -m)"
-case "${os}:${arch}" in
-  Linux:x86_64|Linux:amd64) target="x86_64-unknown-linux-gnu" ;;
-  Linux:aarch64|Linux:arm64) target="aarch64-unknown-linux-gnu" ;;
-  Darwin:x86_64) target="x86_64-apple-darwin" ;;
-  Darwin:arm64|Darwin:aarch64) target="aarch64-apple-darwin" ;;
-  *)
-    echo "precono-install: unsupported platform ${os} ${arch}" >&2
-    echo "precono-install: download a release archive manually or run: cargo install precono" >&2
-    exit 1
-    ;;
-esac
+target="${PRECONO_TARGET:-}"
+if [ -z "${target}" ]; then
+  is_musl=0
+  if [ "${os}" = "Linux" ]; then
+    if [ -f /etc/alpine-release ]; then
+      is_musl=1
+    else
+      for ld in /lib/ld-musl-*; do
+        if [ -e "${ld}" ]; then
+          is_musl=1
+          break
+        fi
+      done
+    fi
+  fi
+  case "${os}:${arch}:${is_musl}" in
+    Linux:x86_64:1|Linux:amd64:1) target="x86_64-unknown-linux-musl" ;;
+    Linux:aarch64:1|Linux:arm64:1) target="aarch64-unknown-linux-musl" ;;
+    Linux:x86_64:0|Linux:amd64:0) target="x86_64-unknown-linux-gnu" ;;
+    Linux:aarch64:0|Linux:arm64:0) target="aarch64-unknown-linux-gnu" ;;
+    Darwin:x86_64:*) target="x86_64-apple-darwin" ;;
+    Darwin:arm64:*|Darwin:aarch64:*) target="aarch64-apple-darwin" ;;
+    *)
+      echo "precono-install: unsupported platform ${os} ${arch}" >&2
+      echo "precono-install: download a release archive manually or run: cargo install precono" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 version="${PRECONO_VERSION:-}"
 if [ -z "${version}" ]; then

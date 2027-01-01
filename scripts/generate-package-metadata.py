@@ -16,6 +16,7 @@ TARGETS = {
     "linux-arm": "aarch64-unknown-linux-gnu",
     "linux-x64": "x86_64-unknown-linux-gnu",
     "windows-x64": "x86_64-pc-windows-msvc",
+    "windows-arm": "aarch64-pc-windows-msvc",
 }
 
 
@@ -78,18 +79,22 @@ end
 
 
 def scoop_manifest(version: str, hashes: dict[str, str]) -> dict:
-    target = TARGETS["windows-x64"]
+    def architecture(key: str) -> dict[str, str]:
+        target = TARGETS[key]
+        return {
+            "url": f"{BASE_URL}/v{version}/precono-{version}-{target}.tar.gz",
+            "hash": hashes[key],
+            "extract_dir": f"precono-{version}-{target}",
+        }
+
     return {
         "version": version,
         "description": "Schema-driven diagnostics and logging-channel message contract",
         "homepage": "https://www.precono.org/",
         "license": "MIT",
         "architecture": {
-            "64bit": {
-                "url": f"{BASE_URL}/v{version}/precono-{version}-{target}.tar.gz",
-                "hash": hashes["windows-x64"],
-                "extract_dir": f"precono-{version}-{target}",
-            }
+            "64bit": architecture("windows-x64"),
+            "arm64": architecture("windows-arm"),
         },
         "bin": ["precono.exe", "preconod.exe", "precono-lsp.exe", "precono-mcp.exe"],
     }

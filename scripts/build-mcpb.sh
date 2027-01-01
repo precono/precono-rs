@@ -36,6 +36,7 @@ targets=(
   "aarch64-unknown-linux-gnu:linux-arm64"
   "x86_64-unknown-linux-gnu:linux-x64"
   "x86_64-pc-windows-msvc:win32-x64"
+  "aarch64-pc-windows-msvc:win32-arm64"
 )
 
 for entry in "${targets[@]}"; do
@@ -52,9 +53,9 @@ for entry in "${targets[@]}"; do
   tar -xzf "${archive}" -C "${extract}"
 
   bin_name="precono-mcp"
-  if [ "${target}" = "x86_64-pc-windows-msvc" ]; then
-    bin_name="precono-mcp.exe"
-  fi
+  case "${target}" in
+    *windows*) bin_name="precono-mcp.exe" ;;
+  esac
   src="$(find "${extract}" -type f -name "${bin_name}" | head -n 1)"
   if [ -z "${src}" ]; then
     echo "error: ${bin_name} not found in ${archive}" >&2

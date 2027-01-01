@@ -176,7 +176,9 @@ jobs:
         with:
           subject-path: dist/release/*
       - name: Stage provenance attestation bundle
-        run: cp "${{ steps.attest.outputs.bundle-path }}" dist/release/provenance.sigstore.json
+        run: |
+          cp "${{ steps.attest.outputs.bundle-path }}" dist/release/provenance.sigstore.json
+          cp "${{ steps.attest.outputs.bundle-path }}" dist/release/provenance.intoto.jsonl
       - name: Create GitHub release and attach binaries
         env:
           GH_TOKEN: ${{ github.token }}

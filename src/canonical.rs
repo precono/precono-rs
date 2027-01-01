@@ -127,3 +127,29 @@ fn float_to_canonical(value: f64) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_floats_with_round_trip_precision() {
+        let value: Value = serde_json::from_str("6e86").unwrap();
+        assert_eq!(canonical_json(&value), "6e+86");
+        let reparsed: Value = serde_json::from_str("6e+86").unwrap();
+        assert_eq!(canonical_json(&reparsed), "6e+86");
+    }
+
+    #[test]
+    fn canonicalizes_extreme_floats_idempotently() {
+        let input = r#"{"a":6e86,"b":1.7976931348623157e308,"c":5e-324,"d":1.2345678901234567e100,"e":-0.0}"#;
+        let value: Value = serde_json::from_str(input).unwrap();
+        let canonical = canonical_json(&value);
+        assert_eq!(
+            canonical,
+            r#"{"a":6e+86,"b":1.7976931348623157e+308,"c":5e-324,"d":1.2345678901234567e+100,"e":0}"#
+        );
+        let reparsed: Value = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(canonical_json(&reparsed), canonical);
+    }
+}

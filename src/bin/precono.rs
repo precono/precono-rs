@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `precono` command-line interface.
 //!
 //! ```text

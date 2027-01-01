@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `precono-mcp` - Model Context Protocol server for Precono over stdio.
 //!
 //! Supports the stateless MCP 2026-07-28 revision (`server/discover`,

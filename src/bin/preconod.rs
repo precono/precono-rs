@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `preconod` — a thin, model-aware local aggregator for Precono JSONL
 //! streams.
 //!

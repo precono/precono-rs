@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! # Precono
 //!
 //! Precono is the shared core data model for harmonized diagnostics and

@@ -41,7 +41,7 @@ The name comes from Latin *praeco* — herald.
 | `src/bin/precono_mcp.rs` | MCP server (stdio and optional stateless HTTP; 2026-07-28 + legacy): schema validation, migration, fixes, agent context, CI outputs, schema resources, prompts, workspace checks and consent-gated repair. |
 | `Dockerfile.mcp` | OCI image for `precono-mcp` (`io.modelcontextprotocol.server.name` labelled). |
 | `mcpb/` | MCPB manifest and cross-platform Node launcher for the universal `precono-mcp` bundle. |
-| `scripts/build-mcpb.sh` | Builds `precono-mcp-<version>.mcpb` from the five release archives. |
+| `scripts/build-mcpb.sh` | Builds `precono-mcp-<version>.mcpb` from the release archives (macOS, Linux and Windows x64/arm64). |
 | `scripts/generate-package-metadata.py` | Builds the Homebrew formula and Scoop manifest from release archives. |
 | `scripts/action-run.sh` | Composite GitHub Action helper for validate and collect modes (verifies release checksums and optional build attestations). |
 | `scripts/verify-checksum.sh`, `scripts/check-release-metadata.py` | Release checksum verifier and metadata consistency checker. |
@@ -542,11 +542,14 @@ cargo clippy --all-targets -- -D warnings
 - **One-line installer** — `curl -fsSL https://github.com/precono/precono-rs/releases/latest/download/install.sh | sh`
   downloads the archive for the current macOS/Linux platform, verifies it
   against the release `SHA256SUMS`, and installs the four binaries into
-  `~/.local/bin` (override with `PRECONO_VERSION` and `PRECONO_INSTALL_DIR`).
+  `~/.local/bin`, including musl Linux detection (override with
+  `PRECONO_VERSION`, `PRECONO_INSTALL_DIR` and `PRECONO_TARGET`).
 - **Prebuilt archives** — every GitHub release attaches
   `precono-<version>-<target>.tar.gz` for `x86_64-unknown-linux-gnu`,
-  `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin`
-  and `x86_64-pc-windows-msvc`, each containing `precono`, `preconod`,
+  `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`,
+  `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`,
+  `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`, each containing
+  `precono`, `preconod`,
   `precono-lsp` and `precono-mcp`, plus `SHA256SUMS` covering all release
   assets, `install.sh`, a CycloneDX 1.5 `sbom.json` generated from
   `Cargo.lock`, and GitHub build-provenance attestations covering the
@@ -564,8 +567,9 @@ cargo clippy --all-targets -- -D warnings
   by `.github/workflows/mcp-registry.yml` after each release.
 - **Homebrew / Scoop** — install with `brew install precono/tap/precono` or
   `scoop bucket add precono https://github.com/precono/scoop-bucket` followed
-  by `scoop install precono`. Every GitHub release attaches `precono.rb` and
-  `scoop-precono.json` generated from the release archives; the
+  by `scoop install precono` (x64 and arm64 Windows). Every GitHub release
+  attaches `precono.rb` and `scoop-precono.json` generated from the release
+  archives; the
   `precono/homebrew-tap` and `precono/scoop-bucket` repositories sync their
   formula/manifest from the latest release on a schedule, and when
   `HOMEBREW_TAP_TOKEN`/`SCOOP_BUCKET_TOKEN` secrets are configured the Release

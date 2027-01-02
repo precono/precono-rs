@@ -1,7 +1,10 @@
 name: Publish MCP Registry entry
 
 on:
-  workflow_run:
+  # Publishes only after the Release workflow succeeds. Every job checks out
+  # main and consumes fixed release assets; no pull-request code or untrusted
+  # artifacts are read, so the workflow_run trigger is used safely.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ["Release"]
     types: [completed]
   workflow_dispatch:
@@ -72,6 +75,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -117,4 +121,9 @@ jobs:
               --title "Record ${version} MCPB bundle SHA-256 in server.json" \
               --body "Automated update from the Publish MCP Registry entry workflow after the v${version} release: sync server.json with the published MCPB bundle digest (${sha})."
           fi
+          # A PR opened with GITHUB_TOKEN does not trigger pull_request workflows,
+          # so dispatch CI explicitly on the branch; workflow_dispatch is exempt
+          # from the GITHUB_TOKEN event suppression and its check runs attach to
+          # the same head commit the required branch-protection checks evaluate.
+          gh workflow run ci.yml --ref "$branch"
           gh pr merge "$branch" --squash --auto --delete-branch

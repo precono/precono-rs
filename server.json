@@ -3,7 +3,7 @@
   "name": "io.github.precono/precono-mcp",
   "title": "Precono",
   "description": "Schema-grounded diagnostics and logging tools for AI agents.",
-  "version": "0.1.10",
+  "version": "0.3.0",
   "websiteUrl": "https://www.precono.org/",
   "repository": {
     "url": "https://github.com/precono/precono-rs",
@@ -13,8 +13,8 @@
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/precono/precono-rs/releases/download/v0.1.10/precono-mcp-0.1.10.mcpb",
-      "version": "0.1.10",
+      "identifier": "https://github.com/precono/precono-rs/releases/download/v0.3.0/precono-mcp-0.3.0.mcpb",
+      "version": "0.3.0",
       "fileSha256": "6ca903dee4a10fc7e28ec8bc569a28907b1bd2707671ec920d8a96ad27bbae51",
       "transport": {
         "type": "stdio"

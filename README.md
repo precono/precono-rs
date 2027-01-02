@@ -3,6 +3,9 @@
 Rust engine for **Precono** — the shared core data model for harmonized
 diagnostics and logging channels in multi-library toolchains.
 
+The Rust reference runtime claims the `core`, `workflow`, `mcp`, `lsp` and
+`collector` conformance classes.
+
 The crate is named `precono` and provides:
 
 - serde models: `Diagnostic`, `Location`, `Range` / `Position`,
@@ -11,7 +14,7 @@ The crate is named `precono` and provides:
   `Level`, `Status`, `Classification` and `Applicability` vocabularies;
 - schema-driven validation against the JSON Schema contract embedded from the
   `precono-schema/` submodule (the single source of truth shared with the
-  Ruby, Python and TypeScript runtimes), including `maximum`, the `provenance`,
+  Ruby, Python, TypeScript and Go runtimes), including `maximum`, the `provenance`,
   `stream_envelope` and `policy` targets;
 - parse / serialize with `schema_version` defaults (`0.3.0`) and unknown-field
   preservation in `unmapped`;

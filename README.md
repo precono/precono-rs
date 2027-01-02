@@ -523,7 +523,9 @@ The MCPB bundle embeds `precono-mcp` for `darwin-arm64`, `darwin-x64`,
 the bundle in its `mcpb` job and attaches it to the GitHub release;
 `.github/workflows/mcp-registry.yml` then syncs `server.json` (version, asset
 URL and SHA-256), publishes the registry entry with GitHub OIDC, and opens an
-auto-merged pull request recording the MCPB SHA-256 in `server.json` on `main`.
+auto-merged pull request recording the MCPB SHA-256 in `server.json` on `main`
+(the workflow dispatches CI on that branch because a pull request opened with
+`GITHUB_TOKEN` does not trigger `pull_request` workflows itself).
 
 The Release workflow also pushes `ghcr.io/precono/preconod` and
 `ghcr.io/precono/precono-mcp` to GHCR. Both container packages are publicly

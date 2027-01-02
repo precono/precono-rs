@@ -1,7 +1,10 @@
 name: Publish MCP Registry entry
 
 on:
-  workflow_run:
+  # Publishes only after the Release workflow succeeds. Every job checks out
+  # main and consumes fixed release assets; no pull-request code or untrusted
+  # artifacts are read, so the workflow_run trigger is used safely.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: ["Release"]
     types: [completed]
   workflow_dispatch:

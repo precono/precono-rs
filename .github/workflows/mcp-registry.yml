@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.1.4)"
+        description: "Release tag to publish (e.g. v0.3.0)"
         required: true
         type: string
 
@@ -65,3 +65,56 @@ jobs:
         run: ./mcp-publisher login github-oidc
       - name: Publish to the MCP Registry
         run: ./mcp-publisher publish --skip-existing server.json
+
+  sync-server-json:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+      - name: Record the release MCPB SHA-256 in server.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [ -z "${version}" ]; then
+            version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          url="https://github.com/precono/precono-rs/releases/download/v${version}/precono-mcp-${version}.mcpb"
+          sha="$(curl -fsSL "$url" | sha256sum | awk '{print $1}')"
+          jq --arg v "$version" --arg u "$url" --arg s "$sha" '
+            .version = $v
+            | .packages = [
+                {
+                  "registryType": "mcpb",
+                  "identifier": $u,
+                  "version": $v,
+                  "fileSha256": $s,
+                  "transport": { "type": "stdio" }
+                }
+              ]
+          ' server.json > server.json.tmp
+          mv server.json.tmp server.json
+          if git diff --quiet -- server.json; then
+            echo "server.json already records the ${version} MCPB SHA-256"
+            exit 0
+          fi
+          branch="chore/server-json-v${version}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add server.json
+          git commit -m "Record ${version} MCPB bundle SHA-256 in server.json"
+          git push --force origin "$branch"
+          if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')" ]; then
+            gh pr create --head "$branch" --base main \
+              --title "Record ${version} MCPB bundle SHA-256 in server.json" \
+              --body "Automated update from the Publish MCP Registry entry workflow after the v${version} release: sync server.json with the published MCPB bundle digest (${sha})."
+          fi
+          gh pr merge "$branch" --squash --auto --delete-branch
